@@ -1154,7 +1154,7 @@ function serializeRequest(request, viewer, { showRequester = false } = {}) {
   if (viewer?.account) {
     fields.isOwnRequest = isRequestOwner(request, viewer);
   }
-  if (showRequester && viewer) {
+  if (showRequester) {
     fields.requester = requester ? { name: requester.name, division: requester.division } : null;
   }
   return fields;
@@ -2368,7 +2368,7 @@ app.get('/requests', (req, res) => {
   const remainingSeconds = isLocked ? Math.ceil(lockRemaining / 1000) : 0;
   const viewer = getViewer(req);
   const requestsWithWait = buildQueueWithEstimatedWait(remainingSeconds);
-  res.json({
+  res.set('Cache-Control', 'private, no-store').json({
     activeRequest: serializeRequest(state.activeRequest, viewer),
     queue: requestsWithWait.map((request) => serializeRequest(request, viewer, { showRequester: true })),
     total: state.requestQueue.length,
@@ -2581,7 +2581,7 @@ app.get('/queue-info', (req, res) => {
   const totalQueuedDurationMs = queueWithEstimate.reduce((sum, item) => sum + (item.estimatedDurationMs || 0), 0);
   const totalQueueMinutes = Math.round(((remainingSeconds * 1000) + totalQueuedDurationMs) / 6000) / 10;
   
-  res.json({
+  res.set('Cache-Control', 'private, no-store').json({
     isLocked,
     lockUntil: state.requestLockUntil,
     remainingSeconds,

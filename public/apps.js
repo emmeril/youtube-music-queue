@@ -167,7 +167,10 @@
                     this.divisionQuota = null;
                     this.priorityCredit = null;
                     this.priorityRequest = false;
-                    this.queue = this.queue.map(({ requester, isOwnRequest, ...request }) => request);
+                    this.queue = this.queue.map(({ requester, isOwnRequest, ...request }) => ({
+                        ...request,
+                        requester: requester ? { name: requester.name, division: requester.division } : null
+                    }));
                     this.activeRequest = null;
                     this.showAddRequestModal = false;
                     this.resetPasswordManagementForm();

@@ -188,7 +188,9 @@ test('accounts share division queue space and keep separate daily priority credi
     assert.equal(foreignRequest.isOwnRequest, false);
     assert.deepEqual(foreignRequest.requester, { name: 'Budi', division: 'office' });
     assert.deepEqual((await findRequest(regularAdmin)).requester, { name: 'Budi', division: 'office' });
-    assert.equal((await findRequest()).requester, undefined);
+    const publicRequest = await findRequest();
+    assert.deepEqual(publicRequest.requester, { name: 'Budi', division: 'office' });
+    assert.equal(publicRequest.isOwnRequest, undefined);
     assert.deepEqual((await findRequest(admin)).requester,
       { username: 'budi', name: 'Budi', division: 'office' });
   }
