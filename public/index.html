@@ -430,11 +430,64 @@
 
         </div>
 
+        <section id="my-requests" x-show="account" aria-labelledby="my-requests-title"
+                 class="mb-6 rounded-2xl p-4 panel-surface md:mb-8 md:p-6">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <h2 id="my-requests-title" class="text-lg font-bold text-white md:text-xl">Request Saya</h2>
+                <button x-ref="addOwnRequestTrigger" @click="openAddRequestModal()" type="button"
+                        aria-haspopup="dialog" :aria-expanded="showAddRequestModal"
+                        class="min-h-11 rounded-lg bg-green-700 px-3 text-sm font-medium text-white transition-colors hover:bg-green-600 md:px-4">
+                    <i class="fas fa-plus mr-1" aria-hidden="true"></i>Tambah Lagu
+                </button>
+            </div>
+
+            <template x-if="divisionQuota && priorityCredit">
+                <div class="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-sm text-gray-300">
+                    <span>Kuota divisi <span x-text="divisionQuota.division"></span>
+                        <strong class="text-white" x-text="divisionQuota.queueCount + '/' + divisionQuota.queueLimit + ' lagu'"></strong>
+                    </span>
+                    <span>Kredit akun <strong class="text-white" x-text="priorityCredit.remaining + '/' + priorityCredit.limit"></strong></span>
+                </div>
+            </template>
+            <p x-show="priorityUnavailable" x-text="priorityUnavailable" class="mt-2 text-sm text-yellow-200" role="status"></p>
+            <p x-show="!divisionQuota && !dataError" class="mt-4 text-sm text-gray-300" role="status">Memuat request Anda…</p>
+            <p x-show="ownRequests.length === 0 && (divisionQuota || dataError)"
+               class="mt-4 rounded-lg border border-gray-700 px-3 py-4 text-sm text-gray-300"
+               x-text="divisionQuota ? 'Belum ada lagu Anda di antrean.' : 'Daftar request gagal dimuat.'"></p>
+
+            <ul x-show="ownRequests.length > 0" class="mt-4 space-y-2">
+                <template x-for="item in ownRequests" :key="item.id">
+                    <li class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-700 bg-gray-800/50 p-3">
+                        <div class="min-w-0 flex-1 basis-44">
+                            <p class="break-words text-sm font-semibold text-white" x-text="item.query"></p>
+                            <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-300">
+                                <span x-text="'Posisi #' + item.position + ' di antrean'"></span>
+                                <span x-show="item.isPriority" class="font-medium text-yellow-200">Prioritas</span>
+                            </div>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <button x-show="!item.isPriority" type="button" @click="promoteRequestToPriority(item)"
+                                    :disabled="Boolean(priorityUnavailable)"
+                                    :aria-label="'Jadikan ' + (item.title || item.query) + ' prioritas'"
+                                    class="rounded-lg px-3 text-sm font-medium text-yellow-200 hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-60">
+                                Prioritaskan
+                            </button>
+                            <button type="button" @click="removeRequest(item)"
+                                    :aria-label="'Hapus ' + (item.title || item.query) + ' dari antrean'"
+                                    class="rounded-lg px-3 text-sm font-medium text-red-200 hover:bg-red-950">
+                                Hapus
+                            </button>
+                        </div>
+                    </li>
+                </template>
+            </ul>
+        </section>
+
         <!-- Request Queue -->
-        <div class="mt-6 md:mt-8 panel-surface rounded-2xl p-4 md:p-6">
+        <section id="global-queue" aria-labelledby="global-queue-title" class="mt-6 md:mt-8 panel-surface rounded-2xl p-4 md:p-6">
             <div class="flex flex-col md:flex-row justify-between items-start md:items-center gap-3 md:gap-0 mb-4 md:mb-6">
                 <div class="flex items-center gap-3 md:gap-4">
-                    <h2 class="text-lg md:text-xl font-bold text-white">
+                    <h2 id="global-queue-title" class="text-lg md:text-xl font-bold text-white">
                         <i class="fas fa-list mr-2 text-blue-400"></i>Antrean Lagu
                         <span class="text-gray-400 ml-2" x-text="'(' + queue.length + '/' + queueLimit + ')'"></span>
                     </h2>
@@ -457,6 +510,7 @@
                 
 	                <div class="flex flex-wrap gap-2 mt-2 md:mt-0">
 	                    <button x-ref="addRequestTrigger"
+	                            x-show="!account"
 	                            @click="openAddRequestModal()"
 	                            type="button"
 	                            class="min-h-11 rounded-lg bg-green-700 px-3 py-1.5 text-sm font-medium text-white transition-colors hover:bg-green-600 focus:outline-none focus:ring-2 focus:ring-green-300 md:px-4 md:py-2"
@@ -486,13 +540,7 @@
                     Prioritas antrean <strong class="text-white" x-text="priorityCount"></strong>
                     <span x-show="!(isAdmin && adminRole === 'super')" x-text="'(batas ' + priorityLimit + ')'"></span>
                 </span>
-                <template x-if="divisionQuota && priorityCredit">
-                    <div class="flex flex-wrap gap-x-5 gap-y-1">
-                        <span><span x-text="divisionQuota.division"></span> <strong class="text-white" x-text="divisionQuota.queueCount + '/' + divisionQuota.queueLimit + ' lagu'"></strong></span>
-                        <span>Kredit akun <strong class="text-white" x-text="priorityCredit.remaining + '/' + priorityCredit.limit"></strong></span>
-                    </div>
-                </template>
-                <span x-show="priorityUnavailable" class="text-yellow-200" x-text="priorityUnavailable"></span>
+                <span x-show="!account && priorityUnavailable" class="text-yellow-200" x-text="priorityUnavailable"></span>
             </div>
 
             <!-- Queue Warning -->
@@ -539,7 +587,8 @@
                  class="text-center py-8 md:py-12 border-2 border-dashed border-gray-800 rounded-xl">
                 <i class="fas fa-music text-3xl md:text-4xl text-gray-700 mb-3 md:mb-4"></i>
                 <p class="text-gray-300 text-base md:text-lg">Belum ada lagu</p>
-                <p class="text-gray-400 text-xs md:text-sm mt-1 md:mt-2">Gunakan tombol Tambah Lagu untuk mengisi antrean.</p>
+                <p class="text-gray-400 text-xs md:text-sm mt-1 md:mt-2"
+                   x-text="account ? 'Tambah lagu lewat Request Saya.' : 'Gunakan tombol Tambah Lagu untuk mengisi antrean.'"></p>
             </div>
             
             <!-- Queue Items Desktop -->
@@ -581,8 +630,8 @@
                                             </span>
                                         </template>
                                     </div>
-                                    <p class="mt-1 break-words text-xs text-gray-300" x-show="adminRole === 'super' || item.isOwnRequest"
-                                       x-text="adminRole === 'super' ? 'Diminta oleh ' + requesterLabel(item) : 'Request Anda'"></p>
+                                    <p class="mt-1 break-words text-xs text-gray-300" x-show="isAdmin && adminRole === 'super'"
+                                       x-text="'Diminta oleh ' + requesterLabel(item)"></p>
                                 </div>
                             </div>
                             
@@ -608,7 +657,7 @@
                                     </div>
                                 </template>
 
-                                <template x-if="canPromoteRequest(item)">
+                                <template x-if="isAdmin && !item.isPriority">
                                     <button @click="promoteRequestToPriority(item)"
                                             :disabled="Boolean(priorityUnavailable)"
                                             :title="priorityUnavailable || 'Jadikan prioritas'"
@@ -622,7 +671,7 @@
                                     <span x-text="'~' + calculateWaitTime(index + 1, item) + 'm'"></span>
                                 </div>
                                 
-                                <template x-if="canRemoveRequest(item)">
+                                <template x-if="isAdmin && adminRole === 'super'">
                                     <button type="button" @click="removeRequest(item)"
                                             class="min-h-11 min-w-11 p-2 text-gray-400 hover:text-red-300 rounded-lg hover:bg-gray-700 transition-colors"
                                             aria-label="Hapus lagu"
@@ -675,8 +724,8 @@
                                         </span>
                                     </template>
                                 </div>
-                                <p class="mt-1 break-words text-xs text-gray-300" x-show="adminRole === 'super' || item.isOwnRequest"
-                                   x-text="adminRole === 'super' ? 'Diminta oleh ' + requesterLabel(item) : 'Request Anda'"></p>
+                                <p class="mt-1 break-words text-xs text-gray-300" x-show="isAdmin && adminRole === 'super'"
+                                   x-text="'Diminta oleh ' + requesterLabel(item)"></p>
                             </div>
                         </div>
                         
@@ -707,7 +756,7 @@
                                     </div>
                                 </template>
 
-                                <template x-if="canPromoteRequest(item)">
+                                <template x-if="isAdmin && !item.isPriority">
                                     <button @click="promoteRequestToPriority(item)"
                                             :disabled="Boolean(priorityUnavailable)"
                                             :title="priorityUnavailable || 'Jadikan prioritas'"
@@ -717,7 +766,7 @@
                                     </button>
                                 </template>
                                 
-                                <template x-if="canRemoveRequest(item)">
+                                <template x-if="isAdmin && adminRole === 'super'">
                                     <button type="button" @click="removeRequest(item)"
                                             class="min-h-11 min-w-11 p-1.5 text-gray-300 hover:text-red-300 rounded-lg hover:bg-gray-700 transition-colors"
                                             aria-label="Hapus lagu"
@@ -730,7 +779,7 @@
                     </div>
                 </template>
             </div>
-        </div>
+        </section>
 
         <!-- Stats Panel -->
         <div class="mt-6 md:mt-8 panel-surface rounded-2xl p-4 md:p-6">

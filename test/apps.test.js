@@ -50,7 +50,7 @@ test('a newer toast cancels the previous dismissal timer', () => {
   assert.equal(state.toastTimeoutId, null);
 });
 
-test('add song modal moves focus in and returns it to the trigger', () => {
+test('add song modal returns focus to the member’s add button', () => {
   const { state } = loadApp();
   state.account = { name: 'Rina', division: 'office' };
   let titleFocusCount = 0;
@@ -62,9 +62,10 @@ test('add song modal moves focus in and returns it to the trigger', () => {
       disabled: false,
       focus() { titleFocusCount += 1; }
     },
-    addRequestTrigger: {
+    addOwnRequestTrigger: {
       focus() { triggerFocusCount += 1; }
-    }
+    },
+    addRequestTrigger: { focus() { assert.fail('The global add button is hidden for members'); } }
   };
 
   state.openAddRequestModal();
@@ -74,6 +75,19 @@ test('add song modal moves focus in and returns it to the trigger', () => {
   state.closeAddRequestModal();
   assert.equal(state.showAddRequestModal, false);
   assert.equal(triggerFocusCount, 1);
+});
+
+test('Request Saya only lists requests marked as owned by the signed-in member', () => {
+  const { state } = loadApp();
+  const first = { id: 'first', isOwnRequest: true };
+  const second = { id: 'second', isOwnRequest: false };
+  state.queue = [first, second];
+  assert.equal(state.ownRequests.length, 0);
+
+  state.account = { username: 'rina', division: 'office' };
+  assert.equal(state.ownRequests.length, 1);
+  assert.equal(state.ownRequests[0], first);
+  assert.equal(state.queue.length, 2);
 });
 
 test('opening the add song form while signed out opens the account dialog', () => {

@@ -36,3 +36,17 @@ test('add song form only exists inside its modal', () => {
   assert.equal((html.match(/id="request-title"/g) || []).length, 1);
   assert.equal((html.match(/id="request-artist"/g) || []).length, 1);
 });
+
+test('member controls are in Request Saya and global row controls are for administrators', () => {
+  const ownStart = html.indexOf('id="my-requests"');
+  const globalStart = html.indexOf('<!-- Request Queue -->');
+  const end = html.indexOf('<!-- Stats Panel -->');
+  assert.ok(ownStart >= 0 && ownStart < globalStart && globalStart < end);
+  const own = html.slice(ownStart, globalStart);
+  const global = html.slice(globalStart, end);
+
+  assert.match(own, /x-for="item in ownRequests"/);
+  assert.match(own, /@click="removeRequest\(item\)"/);
+  assert.match(own, /@click="promoteRequestToPriority\(item\)"/);
+  assert.doesNotMatch(global, /item\.isOwnRequest|x-if="canRemoveRequest\(item\)"|x-if="canPromoteRequest\(item\)"/);
+});

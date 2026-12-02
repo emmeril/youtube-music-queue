@@ -332,6 +332,10 @@
                     return this.isAdmin || Boolean(this.account);
                 },
 
+                get ownRequests() {
+                    return this.account ? this.queue.filter((item) => item.isOwnRequest) : [];
+                },
+
                 get divisionQueueFull() {
                     const quota = this.divisionQuota;
                     return quota && quota.queueCount >= quota.queueLimit;
@@ -462,7 +466,14 @@
                     this.showArtistError = false;
                     this.titleError = '';
                     this.artistError = '';
-                    this.$nextTick(() => this.$refs.addRequestTrigger?.focus());
+                    this.focusAddRequestTrigger();
+                },
+
+                focusAddRequestTrigger() {
+                    this.$nextTick(() => {
+                        const trigger = this.account ? this.$refs.addOwnRequestTrigger : this.$refs.addRequestTrigger;
+                        trigger?.focus();
+                    });
                 },
 
                 trapModalFocus(event, dialog) {
@@ -621,7 +632,7 @@
                             };
                             this.priorityRequest = false;
                             this.showAddRequestModal = false;
-                            this.$nextTick(() => this.$refs.addRequestTrigger?.focus());
+                            this.focusAddRequestTrigger();
                             
                             await this.loadData();
                             
@@ -658,6 +669,7 @@
 
                         if (result.ok) {
                             await this.loadData();
+                            if (this.account) this.focusAddRequestTrigger();
                             this.showToast(`Lagu dihapus: ${result.data?.removed}`, 'success');
                         } else {
                             this.handleApiFailure(result, 'Gagal menghapus lagu');
@@ -833,6 +845,7 @@
 
                         if (result.ok) {
                             await this.loadData();
+                            if (this.account) this.focusAddRequestTrigger();
                             this.showToast('Prioritas aktif', 'success');
                         } else {
                             this.handleApiFailure(result, 'Gagal mengaktifkan prioritas');
