@@ -43,7 +43,9 @@ const INDEX_HTML = fs
 
 // Konstanta
 const QUEUE_LIMIT = 200;
-const DIVISIONS = ['office', 'operator', 'leadear', 'QC', 'finishing'];
+const LEADER_DIVISION = 'leader';
+const LEGACY_LEADER_DIVISION = 'leadear';
+const DIVISIONS = ['office', 'operator', LEADER_DIVISION, 'QC', 'finishing'];
 const MEMBER_PASSWORD_MIN_LENGTH = 8;
 const USERNAME_PATTERN = /^[a-z0-9_.-]{3,32}$/;
 const MAX_REQUESTS_PER_ARTIST = 3;
@@ -1011,6 +1013,30 @@ async function ensureRequestColumns() {
   }
 }
 
+async function migrateLeaderDivision() {
+  await sequelize.transaction(async (transaction) => {
+    await Member.update({ division: LEADER_DIVISION }, {
+      where: { division: LEGACY_LEADER_DIVISION },
+      silent: true,
+      transaction
+    });
+
+    const snapshots = [
+      [Request, 'requester', '$.division'],
+      [AppState, 'activeRequest', '$.requester.division'],
+      [History, 'request', '$.requester.division']
+    ];
+    for (const [model, attribute, jsonPath] of snapshots) {
+      const column = sequelize.col(attribute);
+      await model.update({ [attribute]: sequelize.fn('json_set', column, jsonPath, LEADER_DIVISION) }, {
+        where: sequelize.where(sequelize.fn('json_extract', column, jsonPath), LEGACY_LEADER_DIVISION),
+        silent: true,
+        transaction
+      });
+    }
+  });
+}
+
 function normalizeBoolean(value) {
   if (typeof value === 'boolean') return value;
   if (typeof value === 'string') return value.toLowerCase() === 'true';
@@ -1509,6 +1535,7 @@ async function loadData() {
   try {
     await sequelize.sync();
     await ensureRequestColumns();
+    await migrateLeaderDivision();
     await seedEnvAdminCredentials();
     const credits = await MemberPriorityCredit.findAll({ raw: true, where: { day: getPriorityDay() } });
     for (const { username, day, used } of credits) {
@@ -1873,7 +1900,7 @@ function withMemberAuth(username, work) {
 
 app.post('/auth/register', async (req, res) => {
   const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-  const division = req.body?.division;
+  const division = req.body?.division === LEGACY_LEADER_DIVISION ? LEADER_DIVISION : req.body?.division;
   const username = normalizeUsername(req.body?.username);
   const password = normalizePassword(req.body?.password);
 

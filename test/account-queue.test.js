@@ -300,3 +300,45 @@ test('Super Admin can reset a division account password and revoke only that acc
   assert.equal(data.priorityCredit.remaining, 2);
   assert.equal(data.queue[0].isOwnRequest, true);
 });
+
+test('Leader accounts and request snapshots share one division after migration', async (t) => {
+  const { api, start, stop, sql } = await testServer(t);
+  const register = (username, division) =>
+    api('/auth/register', { body: { name: username, division, username, password } });
+  const original = await register('rina.leader', 'leadear');
+  assert.equal(original.status, 201);
+  const added = await api('/request-song', {
+    token: original.data.token, body: { title: 'Yellow', artist: 'Coldplay', isPriority: true }
+  });
+  assert.equal(added.status, 200);
+  await stop();
+
+  await sql(`
+    UPDATE Members SET division = 'leadear' WHERE username = 'rina.leader';
+    UPDATE Requests SET requester = json_set(requester, '$.division', 'leadear');
+    INSERT INTO AppStates (key, activeRequest, requestLockUntil, createdAt, updatedAt)
+    SELECT 'state', json_object('id', 'legacy-active', 'requester', json(requester)),
+      ${beforeMidnight + 180000}, createdAt, updatedAt FROM Requests WHERE true
+    ON CONFLICT(key) DO UPDATE SET activeRequest = excluded.activeRequest,
+      requestLockUntil = excluded.requestLockUntil;
+    INSERT INTO Histories (id, song, request, timestamp, duration, createdAt, updatedAt)
+    SELECT 'legacy-history', json_object('title', title, 'artist', artist),
+      json_object('id', 'legacy-played', 'requester', json(requester)),
+      time, 180000, createdAt, updatedAt FROM Requests;
+  `);
+  await start();
+
+  const login = await api('/auth/login', { body: { username: 'rina.leader', password } });
+  assert.equal(login.data.account.division, 'leader');
+  const newAccount = await register('budi.leader', 'leader');
+  assert.equal(newAccount.status, 201);
+  const { data: queue } = await api('/queue-info', { token: newAccount.data.token });
+  assert.deepEqual(queue.divisionQuota, { division: 'leader', queueCount: 1, queueLimit: 5 });
+  assert.equal(queue.queue[0].requester.division, 'leader');
+  const { data: admin } = await api('/admin/login', { body: { password } });
+  const { data: status } = await api('/status', { token: admin.token });
+  const { data: history } = await api('/history', { token: admin.token });
+  assert.equal(status.activeRequest.requester.division, 'leader');
+  assert.equal(history.history[0].request.requester.division, 'leader');
+  assert.equal(original.data.account.division, 'leader');
+});
