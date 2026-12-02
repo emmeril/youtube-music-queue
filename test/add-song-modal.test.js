@@ -14,7 +14,7 @@ test('add song form only exists inside its modal', () => {
   const dashboardStart = html.indexOf('<!-- Main Dashboard -->');
   const queueStart = html.indexOf('<!-- Request Queue -->');
   const modalStart = html.indexOf('<!-- Add Song Modal -->');
-  const nextModalStart = html.indexOf('<!-- Request Schedule Modal -->');
+  const nextModalStart = html.indexOf('<!-- Account Modal -->');
 
   assert.ok(dashboardStart >= 0);
   assert.ok(queueStart > dashboardStart);

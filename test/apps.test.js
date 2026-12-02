@@ -52,6 +52,7 @@ test('a newer toast cancels the previous dismissal timer', () => {
 
 test('add song modal moves focus in and returns it to the trigger', () => {
   const { state } = loadApp();
+  state.account = { name: 'Rina', division: 'office' };
   let titleFocusCount = 0;
   let triggerFocusCount = 0;
 
@@ -73,4 +74,46 @@ test('add song modal moves focus in and returns it to the trigger', () => {
   state.closeAddRequestModal();
   assert.equal(state.showAddRequestModal, false);
   assert.equal(triggerFocusCount, 1);
+});
+
+test('opening the add song form while signed out opens the account dialog', () => {
+  const { state } = loadApp();
+  state.$nextTick = () => {};
+
+  state.openAddRequestModal();
+
+  assert.equal(state.showAddRequestModal, false);
+  assert.equal(state.showAuthModal, true);
+  assert.equal(state.resumeAddAfterLogin, true);
+});
+
+test('only Super Admin can prioritize when the global queue already has five priority songs', () => {
+  const { state } = loadApp();
+  state.priorityCount = 5;
+
+  state.isAdmin = true;
+  state.adminRole = 'admin';
+  assert.equal(state.priorityUnavailable, 'Slot prioritas penuh');
+
+  state.adminRole = 'super';
+  assert.equal(state.priorityUnavailable, '');
+});
+
+test('a member can remove their own request and Super Admin can remove any request', () => {
+  const { state } = loadApp();
+  const own = { isOwnRequest: true };
+  const other = { isOwnRequest: false };
+  assert.equal(state.canRemoveRequest(own), false);
+
+  state.account = { name: 'Rina', division: 'office' };
+  assert.equal(state.canRemoveRequest(own), true);
+  assert.equal(state.canRemoveRequest(other), false);
+
+  state.account = null;
+  state.isAdmin = true;
+  state.adminRole = 'admin';
+  assert.equal(state.canRemoveRequest(other), false);
+
+  state.adminRole = 'super';
+  assert.equal(state.canRemoveRequest(other), true);
 });

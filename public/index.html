@@ -19,6 +19,19 @@
             outline: 3px solid #60a5fa;
             outline-offset: 2px;
         }
+        .account-field {
+            width: 100%;
+            border: 1px solid #6b7280;
+            border-radius: 0.5rem;
+            background: #111827;
+            padding: 0.5rem 0.75rem;
+            color: #fff;
+            font-size: 1rem;
+        }
+        .account-field:disabled {
+            cursor: not-allowed;
+            opacity: 0.65;
+        }
         .panel-surface {
             background: rgba(255, 255, 255, 0.05);
             border: 1px solid rgba(255, 255, 255, 0.1);
@@ -255,16 +268,6 @@
             display: flex;
             gap: 8px;
         }
-        @media (min-width: 769px) {
-            .mobile-queue-item {
-                display: none;
-            }
-        }
-        @media (max-width: 768px) {
-            .queue-item:not(.mobile-queue-item) {
-                display: none;
-            }
-        }
         @media (prefers-reduced-motion: reduce) {
             *, *::before, *::after {
                 animation-duration: 0.01ms !important;
@@ -294,7 +297,7 @@
         }
     </script>
 
-    <div x-data="app()" x-init="init()" x-cloak class="max-w-7xl mx-auto p-4 md:p-6">
+    <div x-data="app()" x-cloak class="max-w-7xl mx-auto p-4 md:p-6">
         
         <!-- Header -->
         <header class="mb-8">
@@ -305,7 +308,7 @@
                             <i class="fas fa-music mr-2 md:mr-3"></i>YouTube Music Monse
                         </h1>
                     </div>
-                    <p class="text-gray-400 mt-2 text-sm md:text-base">Maksimal 100 lagu</p>
+                    <p class="text-gray-400 mt-2 text-sm md:text-base" x-text="'Maksimal ' + queueLimit + ' lagu'"></p>
                 </div>
                 <div class="flex items-center gap-4 w-full md:w-auto header-actions-mobile">
                     <div class="flex h-11 items-center gap-2 rounded-lg bg-gray-800 px-3 md:px-4">
@@ -315,29 +318,30 @@
                         </span>
                     </div>
                     
-                    <!-- Tombol Admin -->
-                    <template x-if="!isAdmin">
-                        <button @click="openAdminLoginModal()"
+                    <template x-if="!isLoggedIn">
+                        <button x-ref="authTrigger"
+                                @click="openAuthModal()"
                                 type="button"
-                                aria-label="Buka login admin"
-                                class="h-11 min-w-11 rounded-lg bg-gray-800 px-3 transition-colors hover:bg-gray-700 md:px-4">
-                            <i class="fas fa-user-shield md:mr-2"></i>
-                            <span class="hidden md:inline">Admin</span>
+                                class="h-11 rounded-lg bg-gray-800 px-3 text-sm font-semibold transition-colors hover:bg-gray-700 md:px-4">
+                            Masuk / Daftar
                         </button>
                     </template>
 
-                    <template x-if="isAdmin">
-                        <div class="flex items-center gap-2">
-                            <div class="flex h-11 min-w-11 items-center justify-center rounded-lg px-2 text-xs md:px-3 md:text-sm"
-                                 :class="adminRole === 'super' ? 'super-admin-badge text-white' : 'admin-badge text-white'">
-                                <i class="fas fa-user-shield mr-1"></i>
-                                <span class="hidden md:inline" x-text="adminRole === 'super' ? 'Super Admin' : 'Admin'"></span>
+                    <template x-if="isLoggedIn">
+                        <div class="flex min-w-0 items-center gap-2">
+                            <div class="min-w-0 rounded-lg px-2 py-2 text-xs text-white md:px-3 md:text-sm"
+                                 :class="adminRole === 'super' ? 'super-admin-badge' : (isAdmin ? 'admin-badge' : 'bg-gray-800')">
+                                <span class="block truncate font-semibold"
+                                      x-text="account?.name || (adminRole === 'super' ? 'Super Admin' : 'Admin')"></span>
+                                <span class="block text-xs text-gray-300" x-show="account" x-text="account?.division"></span>
                             </div>
-                            <button @click="adminLogout()" 
+                            <button x-ref="logoutTrigger"
+                                    @click="logout()"
                                     type="button"
-                                    aria-label="Keluar dari mode admin"
+                                    aria-label="Keluar"
+                                    title="Keluar"
                                     class="h-11 min-w-11 rounded-lg bg-red-800 px-2 text-sm transition-colors hover:bg-red-700 md:px-3">
-                                <i class="fas fa-sign-out-alt"></i>
+                                <i class="fas fa-sign-out-alt" aria-hidden="true"></i>
                             </button>
                         </div>
                     </template>
@@ -477,6 +481,20 @@
                 </div>
             </div>
             
+            <div class="mb-4 flex flex-wrap gap-x-5 gap-y-1 text-sm text-gray-300">
+                <span>
+                    Prioritas antrean <strong class="text-white" x-text="priorityCount"></strong>
+                    <span x-show="!(isAdmin && adminRole === 'super')" x-text="'(batas ' + priorityLimit + ')'"></span>
+                </span>
+                <template x-if="divisionQuota && priorityCredit">
+                    <div class="flex flex-wrap gap-x-5 gap-y-1">
+                        <span><span x-text="divisionQuota.division"></span> <strong class="text-white" x-text="divisionQuota.queueCount + '/' + divisionQuota.queueLimit + ' lagu'"></strong></span>
+                        <span>Kredit akun <strong class="text-white" x-text="priorityCredit.remaining + '/' + priorityCredit.limit"></strong></span>
+                    </div>
+                </template>
+                <span x-show="priorityUnavailable" class="text-yellow-200" x-text="priorityUnavailable"></span>
+            </div>
+
             <!-- Queue Warning -->
 	            <div x-show="queue.length >= queueLimit" 
 	                 class="mb-4 p-3 md:p-4 bg-red-900/20 border border-red-700/50 rounded-xl">
@@ -563,6 +581,8 @@
                                             </span>
                                         </template>
                                     </div>
+                                    <p class="mt-1 break-words text-xs text-gray-300" x-show="adminRole === 'super' || item.isOwnRequest"
+                                       x-text="adminRole === 'super' ? 'Diminta oleh ' + requesterLabel(item) : 'Request Anda'"></p>
                                 </div>
                             </div>
                             
@@ -588,11 +608,12 @@
                                     </div>
                                 </template>
 
-                                <template x-if="isAdmin && !item.isPriority">
-                                    <button @click="promoteRequestToPriority(item.id)"
-                                            class="min-h-11 min-w-11 p-2 text-gray-400 hover:text-yellow-300 rounded-lg hover:bg-gray-700 transition-colors"
-                                            aria-label="Jadikan lagu prioritas"
-                                            title="Jadikan prioritas">
+                                <template x-if="canPromoteRequest(item)">
+                                    <button @click="promoteRequestToPriority(item)"
+                                            :disabled="Boolean(priorityUnavailable)"
+                                            :title="priorityUnavailable || 'Jadikan prioritas'"
+                                            class="min-h-11 min-w-11 p-2 text-gray-400 hover:text-yellow-300 rounded-lg hover:bg-gray-700 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+                                            aria-label="Jadikan lagu prioritas">
                                         <i class="fas fa-crown"></i>
                                     </button>
                                 </template>
@@ -601,9 +622,8 @@
                                     <span x-text="'~' + calculateWaitTime(index + 1, item) + 'm'"></span>
                                 </div>
                                 
-                                <!-- Tombol Hapus (Hanya Super Admin) -->
-                                <template x-if="isAdmin && adminRole === 'super'">
-                                    <button @click="removeRequest(item.id)"
+                                <template x-if="canRemoveRequest(item)">
+                                    <button type="button" @click="removeRequest(item)"
                                             class="min-h-11 min-w-11 p-2 text-gray-400 hover:text-red-300 rounded-lg hover:bg-gray-700 transition-colors"
                                             aria-label="Hapus lagu"
                                             title="Hapus lagu">
@@ -655,6 +675,8 @@
                                         </span>
                                     </template>
                                 </div>
+                                <p class="mt-1 break-words text-xs text-gray-300" x-show="adminRole === 'super' || item.isOwnRequest"
+                                   x-text="adminRole === 'super' ? 'Diminta oleh ' + requesterLabel(item) : 'Request Anda'"></p>
                             </div>
                         </div>
                         
@@ -685,18 +707,18 @@
                                     </div>
                                 </template>
 
-                                <template x-if="isAdmin && !item.isPriority">
-                                    <button @click="promoteRequestToPriority(item.id)"
-                                            class="min-h-11 min-w-11 p-1.5 text-gray-300 hover:text-yellow-300 rounded-lg hover:bg-gray-700 transition-colors"
-                                            aria-label="Jadikan lagu prioritas"
-                                            title="Jadikan prioritas">
+                                <template x-if="canPromoteRequest(item)">
+                                    <button @click="promoteRequestToPriority(item)"
+                                            :disabled="Boolean(priorityUnavailable)"
+                                            :title="priorityUnavailable || 'Jadikan prioritas'"
+                                            class="min-h-11 min-w-11 p-1.5 text-gray-300 hover:text-yellow-300 rounded-lg hover:bg-gray-700 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+                                            aria-label="Jadikan lagu prioritas">
                                         <i class="fas fa-crown text-xs"></i>
                                     </button>
                                 </template>
                                 
-                                <!-- Tombol Hapus (Hanya Super Admin) -->
-                                <template x-if="isAdmin && adminRole === 'super'">
-                                    <button @click="removeRequest(item.id)"
+                                <template x-if="canRemoveRequest(item)">
+                                    <button type="button" @click="removeRequest(item)"
                                             class="min-h-11 min-w-11 p-1.5 text-gray-300 hover:text-red-300 rounded-lg hover:bg-gray-700 transition-colors"
                                             aria-label="Hapus lagu"
                                             title="Hapus lagu">
@@ -717,13 +739,8 @@
                     <i class="fas fa-chart-bar mr-2 text-blue-400"></i>Statistik
                 </h2>
                 <div x-show="isAdmin && adminRole === 'super'" class="flex flex-wrap items-center gap-2">
-                    <button @click="openRequestScheduleModal()"
-                            type="button"
-                            class="h-11 px-3 text-xs md:text-sm bg-blue-700 hover:bg-blue-600 text-white rounded-lg transition-colors flex items-center justify-center gap-2 focus:outline-none focus:ring-2 focus:ring-blue-400">
-                        <i class="fas fa-clock" aria-hidden="true"></i>
-                        <span>Jadwal</span>
-                    </button>
-                    <button @click="openPasswordManagementModal()"
+                    <button x-ref="passwordManagementTrigger"
+                            @click="openPasswordManagementModal()"
                             type="button"
                             class="h-11 px-3 text-xs md:text-sm bg-yellow-700 hover:bg-yellow-800 text-white rounded-lg transition-colors flex items-center justify-center gap-2 focus:outline-none focus:ring-2 focus:ring-yellow-400">
                         <i class="fas fa-key" aria-hidden="true"></i>
@@ -822,32 +839,20 @@
                 </div>
 
                 <form @submit.prevent="addRequest()" class="mt-5 space-y-4" :aria-busy="isLoading">
-                    <div x-show="requestSchedule.enabled"
-                         class="rounded-lg border px-3 py-3 text-sm"
-                         :class="requestSchedule.isOpen || isAdmin ? 'border-green-800 bg-green-950/30 text-green-200' : 'border-amber-700 bg-amber-950/40 text-amber-100'"
-                         role="status"
-                         aria-live="polite">
-                        <div class="flex items-start gap-2">
-                            <i class="fas mt-0.5" aria-hidden="true" :class="requestSchedule.isOpen || isAdmin ? 'fa-clock text-green-400' : 'fa-lock text-amber-400'"></i>
-                            <div>
-                                <p class="font-medium" x-text="requestSchedule.isOpen || isAdmin ? 'Request dibuka' : 'Request ditutup'"></p>
-                                <p class="mt-1 text-xs opacity-90">
-                                    <span x-text="requestSchedule.startTime"></span> sampai <span x-text="requestSchedule.endTime"></span> (<span x-text="requestSchedule.timeZone"></span>).
-                                    <span x-show="isAdmin">Admin tetap bisa menambah lagu.</span>
-                                </p>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div x-show="isAdmin" class="flex min-h-11 items-center gap-2">
-                        <input type="checkbox"
-                               x-model="priorityRequest"
-                               id="priority"
-                               :disabled="isLoading"
-                               class="h-5 w-5 rounded border-gray-600 bg-gray-700 text-yellow-600 focus:ring-2 focus:ring-yellow-400">
-                        <label for="priority" class="flex min-h-11 items-center text-sm text-yellow-300">
-                            <i class="fas fa-crown mr-1" aria-hidden="true"></i>Masukkan sebagai prioritas
+                    <p x-show="divisionQueueFull" class="rounded-lg border border-amber-700 bg-amber-950/40 px-3 py-2 text-sm text-amber-100" role="status"
+                       x-text="'Divisi ' + divisionQuota?.division + ' sudah memiliki ' + divisionQuota?.queueLimit + ' lagu di antrean.'"></p>
+                    <div>
+                        <label for="priority" class="flex min-h-11 items-center gap-2 text-sm text-yellow-200">
+                            <input type="checkbox"
+                                   x-model="priorityRequest"
+                                   id="priority"
+                                   :disabled="isLoading || divisionQueueFull || Boolean(priorityUnavailable)"
+                                   aria-describedby="priority-help"
+                                   class="h-5 w-5 rounded border-gray-600 bg-gray-700 text-yellow-600 focus:ring-2 focus:ring-yellow-400 disabled:cursor-not-allowed">
+                            Masukkan sebagai prioritas
                         </label>
+                        <p id="priority-help" x-show="priorityUnavailable || priorityCredit" class="text-xs text-gray-300"
+                           x-text="priorityUnavailable || (priorityCredit ? 'Sisa ' + priorityCredit.remaining + '/' + priorityCredit.limit + ' kredit akun. Reset pukul 00.00 WIB.' : '')"></p>
                     </div>
 
                     <div>
@@ -858,7 +863,7 @@
                                x-ref="addRequestTitleInput"
                                type="text"
                                x-model="newRequest.title"
-                               :disabled="isLoading || isRegularUserScheduleClosed()"
+                               :disabled="isLoading || divisionQueueFull"
                                :aria-invalid="showTitleError"
                                aria-describedby="request-title-error request-title-help"
                                placeholder="Contoh: Bad Liar"
@@ -879,7 +884,7 @@
                         <input id="request-artist"
                                type="text"
                                x-model="newRequest.artist"
-                               :disabled="isLoading || isRegularUserScheduleClosed()"
+                               :disabled="isLoading || divisionQueueFull"
                                :aria-invalid="showArtistError"
                                aria-describedby="request-artist-error request-artist-help"
                                placeholder="Contoh: Imagine Dragons"
@@ -920,141 +925,97 @@
                             Batal
                         </button>
                         <button type="submit"
-                                :disabled="isLoading || isRegularUserScheduleClosed() || !newRequest.title.trim() || !newRequest.artist.trim() || queue.length >= queueLimit"
+                                :disabled="isLoading || divisionQueueFull || !newRequest.title.trim() || !newRequest.artist.trim() || queue.length >= queueLimit"
                                 class="min-h-11 rounded-lg bg-red-700 px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-red-600 focus:outline-none focus:ring-2 focus:ring-red-300 disabled:cursor-not-allowed disabled:opacity-50 sm:min-w-44">
                             <i :class="isLoading ? 'fas fa-spinner fa-spin' : 'fas fa-plus'" class="mr-2" aria-hidden="true"></i>
-                            <span x-text="isLoading ? (geminiNormalizationEnabled ? 'Memeriksa...' : 'Menambahkan...') : (isRegularUserScheduleClosed() ? 'Request ditutup' : (queue.length >= queueLimit ? 'Antrean penuh' : (priorityRequest && isAdmin ? 'Tambah Prioritas' : 'Tambah Lagu')))"></span>
+                            <span x-text="isLoading ? (geminiNormalizationEnabled ? 'Memeriksa...' : 'Menambahkan...') : (queue.length >= queueLimit ? 'Antrean penuh' : (priorityRequest ? 'Tambah Prioritas' : 'Tambah Lagu'))"></span>
                         </button>
                     </div>
                 </form>
             </div>
         </div>
 
-        <!-- Request Schedule Modal -->
-        <div x-show="showRequestScheduleModal && isAdmin && adminRole === 'super'"
+        <!-- Account Modal -->
+        <div x-show="showAuthModal"
              x-cloak
-             @keydown.escape.window="closeRequestScheduleModal()"
-             @click.self="closeRequestScheduleModal()"
-             x-transition:enter="transition ease-out duration-200"
-             x-transition:enter-start="opacity-0"
-             x-transition:enter-end="opacity-100"
-             x-transition:leave="transition ease-in duration-150"
-             x-transition:leave-start="opacity-100"
-             x-transition:leave-end="opacity-0"
-             class="fixed inset-0 z-50 flex items-center justify-center bg-gray-900/80 p-4"
+             @keydown.escape.window="closeAuthModal()"
+             @click.self="closeAuthModal()"
+             class="fixed inset-0 z-50 flex items-center justify-center bg-gray-900/80 p-3 sm:p-4"
              role="dialog"
              aria-modal="true"
-             aria-labelledby="request-schedule-title">
-            <div x-ref="requestScheduleDialog"
+             aria-labelledby="auth-title">
+            <div x-ref="authDialog"
                  tabindex="-1"
-                 class="w-full max-w-lg max-h-[90dvh] overflow-y-auto rounded-2xl border border-gray-700 bg-gray-800 p-5 md:p-6">
-                <div class="flex items-start justify-between gap-4">
-                    <div>
-                        <h2 id="request-schedule-title" class="text-xl md:text-2xl font-bold text-white">Jadwal Request</h2>
-                        <p class="mt-1 text-sm text-gray-300">Atur jam request user.</p>
-                    </div>
+                 @keydown.tab="trapModalFocus($event, $refs.authDialog)"
+                 class="w-full max-w-md max-h-[calc(100dvh-1.5rem)] overflow-y-auto overscroll-contain rounded-2xl border border-gray-700 bg-gray-800 p-4 sm:max-h-[90dvh] sm:p-6">
+                <div class="flex items-center justify-between gap-4">
+                    <h2 id="auth-title" class="text-xl font-bold text-white"
+                        x-text="authMode === 'register' ? 'Daftar Akun' : (authMode === 'admin' ? 'Masuk Admin' : 'Masuk Akun')"></h2>
                     <button type="button"
-                            @click="closeRequestScheduleModal()"
-                            :disabled="isSavingRequestSchedule"
-                            class="min-h-11 min-w-11 rounded-lg text-gray-300 hover:bg-gray-700 hover:text-white focus:outline-none focus:ring-2 focus:ring-blue-400 disabled:opacity-50"
-                            aria-label="Tutup jadwal">
+                            @click="closeAuthModal()"
+                            :disabled="isSubmittingAuth"
+                            class="min-h-11 min-w-11 rounded-lg text-gray-300 hover:bg-gray-700 hover:text-white disabled:opacity-50"
+                            aria-label="Tutup formulir akun">
                         <i class="fas fa-times" aria-hidden="true"></i>
                     </button>
                 </div>
 
-                <div class="mt-5 space-y-4">
-                    <label class="flex min-h-11 cursor-pointer items-center gap-3 text-sm text-gray-100">
-                        <input type="checkbox"
-                               x-model="requestScheduleForm.enabled"
-                               @change="requestScheduleFormDirty = true"
-                               class="h-5 w-5 rounded border-gray-500 bg-gray-900 text-blue-600 focus:ring-2 focus:ring-blue-400">
-                        <span>Aktifkan jadwal</span>
-                    </label>
-
-                    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                        <label class="block text-sm font-medium text-gray-200">
-                            Mulai
-                            <input type="time"
-                                   x-model="requestScheduleForm.startTime"
-                                   @input="requestScheduleFormDirty = true"
-                                   class="mt-2 min-h-11 w-full rounded-lg border border-gray-500 bg-gray-900 px-3 text-base text-white focus:border-blue-400 focus:outline-none focus:ring-2 focus:ring-blue-400/40">
-                        </label>
-                        <label class="block text-sm font-medium text-gray-200">
-                            Selesai
-                            <input type="time"
-                                   x-model="requestScheduleForm.endTime"
-                                   @input="requestScheduleFormDirty = true"
-                                   class="mt-2 min-h-11 w-full rounded-lg border border-gray-500 bg-gray-900 px-3 text-base text-white focus:border-blue-400 focus:outline-none focus:ring-2 focus:ring-blue-400/40">
-                        </label>
+                <form @submit.prevent="submitAuth()" class="mt-4 space-y-3" :aria-busy="isSubmittingAuth">
+                    <div x-show="authMode === 'register'" class="space-y-3">
+                        <div>
+                            <label for="account-name" class="mb-1 block text-sm font-medium text-gray-200">Nama</label>
+                            <input id="account-name" x-ref="authName" x-model="authForm.name"
+                                   autocomplete="name" maxlength="100" :required="authMode === 'register'"
+                                   :disabled="authMode !== 'register' || isSubmittingAuth" class="account-field">
+                        </div>
+                        <div>
+                            <label for="account-division" class="mb-1 block text-sm font-medium text-gray-200">Divisi</label>
+                            <select id="account-division" x-model="authForm.division" :required="authMode === 'register'"
+                                    :disabled="authMode !== 'register' || isSubmittingAuth" class="account-field">
+                                <option value="" disabled>Pilih divisi</option>
+                                <option value="office">Office</option>
+                                <option value="operator">Operator</option>
+                                <option value="leadear">Leadear</option>
+                                <option value="QC">QC</option>
+                                <option value="finishing">Finishing</option>
+                            </select>
+                        </div>
                     </div>
 
-                    <p class="text-xs leading-5 text-gray-300">
-                        Zona <span x-text="requestSchedule.timeZone"></span>. Jadwal bisa melewati tengah malam. Admin tidak dibatasi jadwal.
-                    </p>
-
-                    <div class="flex flex-col-reverse gap-2 pt-1 sm:flex-row sm:justify-end">
-                        <button type="button"
-                                @click="closeRequestScheduleModal()"
-                                :disabled="isSavingRequestSchedule"
-                                class="min-h-11 rounded-lg bg-gray-700 px-4 py-2 text-sm font-semibold text-white hover:bg-gray-600 focus:outline-none focus:ring-2 focus:ring-gray-400 disabled:opacity-50">
-                            Batal
-                        </button>
-                        <button type="button"
-                                @click="saveRequestSchedule()"
-                                :disabled="isSavingRequestSchedule || !requestScheduleFormDirty"
-                                class="min-h-11 rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-400 disabled:cursor-not-allowed disabled:opacity-50">
-                            <i class="fas fa-save mr-2" aria-hidden="true"></i>
-                            <span x-text="isSavingRequestSchedule ? 'Menyimpan...' : 'Simpan'"></span>
-                        </button>
+                    <div x-show="authMode !== 'admin'">
+                        <label for="account-username" class="mb-1 block text-sm font-medium text-gray-200">Username</label>
+                        <input id="account-username" x-ref="authUsername" x-model="authForm.username"
+                               autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32"
+                               :required="authMode !== 'admin'" :disabled="authMode === 'admin' || isSubmittingAuth"
+                               class="account-field">
+                        <p x-show="authMode === 'register'" class="mt-1 text-xs text-gray-300">3–32 karakter. Gunakan huruf, angka, titik, garis bawah, atau tanda hubung.</p>
                     </div>
-                </div>
-            </div>
-        </div>
 
-        <!-- Admin Login Modal -->
-        <div x-show="showAdminLogin"
-             x-cloak
-             @keydown.escape.window="closeAdminLoginModal()"
-             @click.self="closeAdminLoginModal()"
-             x-transition:enter="transition ease-out duration-300"
-             x-transition:enter-start="opacity-0"
-             x-transition:enter-end="opacity-100"
-             x-transition:leave="transition ease-in duration-200"
-             x-transition:leave-start="opacity-100"
-             x-transition:leave-end="opacity-0"
-             class="fixed inset-0 bg-gray-900/80 flex items-center justify-center z-50 p-4"
-             role="dialog"
-             aria-modal="true"
-             aria-labelledby="admin-login-title">
-            <div class="bg-gray-800 rounded-2xl p-5 md:p-6 w-full max-w-md max-h-[90dvh] overflow-y-auto">
-                <h2 id="admin-login-title" class="text-xl md:text-2xl font-bold mb-4">Login Admin</h2>
-                <div class="space-y-4">
                     <div>
-                        <label for="admin-password" class="sr-only">Password admin</label>
-                        <input id="admin-password"
-                               x-ref="adminPasswordInput"
-                               x-model="adminPassword" type="password"
-                               autocomplete="current-password"
-                               placeholder="Masukkan password admin"
-                               @keydown.enter="adminLogin()"
-                               class="w-full bg-gray-700 border border-gray-600 rounded-lg px-4 py-3 focus:outline-none focus:border-red-500 transition-colors">
+                        <label for="account-password" class="mb-1 block text-sm font-medium text-gray-200">Password</label>
+                        <input id="account-password" x-ref="authPassword" x-model="authForm.password" type="password"
+                               :autocomplete="authMode === 'register' ? 'new-password' : 'current-password'" required
+                               :minlength="authMode === 'register' ? 8 : null" :maxlength="authMode === 'admin' ? null : 100"
+                               :disabled="isSubmittingAuth" class="account-field">
+                        <p x-show="authMode === 'register'" class="mt-1 text-xs text-gray-300">Minimal 8 karakter.</p>
                     </div>
-                    <div class="text-xs text-gray-400">
-                        <i class="fas fa-info-circle mr-1"></i>
-                        Gunakan password Admin atau Super Admin.
-                    </div>
-                    <div class="flex justify-end gap-3 md:gap-4">
-                        <button @click="closeAdminLoginModal()"
-                                type="button"
-                                class="px-3 py-2 md:px-4 md:py-2 bg-gray-700 hover:bg-gray-600 rounded-lg transition-colors">
-                            Batal
-                        </button>
-                        <button @click="adminLogin()"
-                                type="button"
-                                class="px-3 py-2 md:px-4 md:py-2 bg-gradient-to-r from-red-600 to-red-800 hover:from-red-700 hover:to-red-900 rounded-lg transition-colors">
-                            Login
-                        </button>
-                    </div>
+
+                    <p x-show="authError" x-text="authError" role="alert"
+                       class="rounded-lg border border-red-700 bg-red-950/40 px-3 py-2 text-sm text-red-100"></p>
+
+                    <button type="submit"
+                            :disabled="isSubmittingAuth"
+                            class="w-full rounded-lg bg-red-700 px-4 py-2 text-sm font-semibold text-white hover:bg-red-600 disabled:cursor-not-allowed disabled:opacity-60"
+                            x-text="isSubmittingAuth ? 'Memproses…' : (authMode === 'register' ? 'Daftar' : 'Masuk')"></button>
+                </form>
+
+                <div class="mt-3 flex flex-wrap gap-x-2 border-t border-gray-700 pt-2">
+                    <button type="button" x-show="authMode !== 'login'" @click="setAuthMode('login')"
+                            :disabled="isSubmittingAuth" class="rounded-lg px-2 text-sm text-gray-200 hover:bg-gray-700 disabled:opacity-60">Masuk Akun</button>
+                    <button type="button" x-show="authMode !== 'register'" @click="setAuthMode('register')"
+                            :disabled="isSubmittingAuth" class="rounded-lg px-2 text-sm text-gray-200 hover:bg-gray-700 disabled:opacity-60">Daftar Akun</button>
+                    <button type="button" x-show="authMode !== 'admin'" @click="setAuthMode('admin')"
+                            :disabled="isSubmittingAuth" class="rounded-lg px-2 text-sm text-gray-200 hover:bg-gray-700 disabled:opacity-60">Masuk Admin</button>
                 </div>
             </div>
         </div>
@@ -1074,53 +1035,68 @@
              role="dialog"
              aria-modal="true"
              aria-labelledby="password-management-title">
-            <div class="bg-gray-800 rounded-2xl p-5 md:p-6 w-full max-w-md max-h-[90dvh] overflow-y-auto">
-                <h2 id="password-management-title" class="text-xl md:text-2xl font-bold mb-4">Ubah Password</h2>
-                <div class="space-y-3">
-                    <label for="password-role" class="sr-only">Role yang diubah</label>
-                    <select id="password-role"
-                            x-ref="passwordRoleSelect"
-                            x-model="passwordManagementRole"
-                            class="w-full bg-gray-700 border border-gray-600 rounded-lg px-4 py-3 focus:outline-none focus:border-yellow-500">
-                        <option value="admin">Admin</option>
-                        <option value="super">Super Admin</option>
-                    </select>
-                    <label for="managed-password" class="sr-only">Password baru</label>
-                    <input id="managed-password"
-                           x-model="passwordManagementValue"
-                           type="password"
-                           autocomplete="new-password"
-                           placeholder="Password baru"
-                           minlength="4"
-                           maxlength="100"
-                           class="w-full bg-gray-700 border border-gray-600 rounded-lg px-4 py-3 focus:outline-none focus:border-yellow-500">
-                    <label for="managed-password-confirm" class="sr-only">Konfirmasi password baru</label>
-                    <input id="managed-password-confirm"
-                           x-model="passwordManagementConfirm"
-                           type="password"
-                           autocomplete="new-password"
-                           placeholder="Konfirmasi password"
-                           minlength="4"
-                           maxlength="100"
-                           @keydown.enter="updateManagedPassword()"
-                           class="w-full bg-gray-700 border border-gray-600 rounded-lg px-4 py-3 focus:outline-none focus:border-yellow-500">
-                    <div class="text-xs text-gray-400">
-                        <i class="fas fa-info-circle mr-1"></i>
-                        Khusus Super Admin.
+            <div x-ref="passwordManagementDialog" tabindex="-1"
+                 @keydown.tab="trapModalFocus($event, $refs.passwordManagementDialog)"
+                 class="w-full max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain rounded-2xl border border-gray-700 bg-gray-800 p-4 sm:p-6">
+                <h2 id="password-management-title" class="mb-4 text-xl font-bold md:text-2xl">Ubah Password</h2>
+                <form @submit.prevent="updateManagedPassword()" class="space-y-3" :aria-busy="isSavingManagedPassword">
+                    <div>
+                        <label for="password-role" class="mb-1 block text-sm font-medium text-gray-200">Jenis akun</label>
+                        <select id="password-role" x-ref="passwordRoleSelect" x-model="passwordManagementRole"
+                                @change="changeManagedPasswordRole($event.target.value)" :disabled="isSavingManagedPassword"
+                                class="account-field">
+                            <option value="admin">Admin</option>
+                            <option value="super">Super Admin</option>
+                            <option value="member">Akun Divisi</option>
+                        </select>
                     </div>
-                    <div class="flex justify-end gap-3 md:gap-4">
+                    <div x-show="passwordManagementRole === 'member'">
+                        <label for="managed-account" class="mb-1 block text-sm font-medium text-gray-200">Akun divisi</label>
+                        <select id="managed-account" x-model="passwordManagementUsername"
+                                @change="clearManagedPasswordFields()" :required="passwordManagementRole === 'member'"
+                                :disabled="passwordManagementRole !== 'member' || isSavingManagedPassword || !passwordManagementAccounts?.length"
+                                class="account-field truncate">
+                            <option value="" disabled>Pilih akun</option>
+                            <template x-for="member in passwordManagementAccounts || []" :key="member.username">
+                                <option :value="member.username" x-text="member.name + ' · ' + member.division + ' (' + member.username + ')'"></option>
+                            </template>
+                        </select>
+                        <p x-show="isLoadingManagedAccounts" class="mt-1 text-sm text-gray-300" role="status">Memuat akun divisi…</p>
+                        <p x-show="passwordManagementAccounts?.length === 0" class="mt-1 text-sm text-gray-300">Belum ada akun divisi.</p>
+                        <div x-show="passwordAccountsError" class="mt-2 rounded-lg border border-red-700 bg-red-950/40 px-3 py-2">
+                            <p x-text="passwordAccountsError" class="text-sm text-red-100" role="alert"></p>
+                            <button type="button" @click="loadManagedAccounts()" :disabled="isLoadingManagedAccounts"
+                                    class="rounded-lg px-2 text-sm font-semibold text-white hover:bg-gray-700">Coba lagi</button>
+                        </div>
+                    </div>
+                    <div>
+                        <label for="managed-password" class="mb-1 block text-sm font-medium text-gray-200">Password baru</label>
+                        <input id="managed-password" x-model="passwordManagementValue" type="password" autocomplete="new-password"
+                               :minlength="passwordManagementRole === 'member' ? 8 : 4" maxlength="100" required
+                               :disabled="isSavingManagedPassword" aria-describedby="managed-password-help" class="account-field">
+                        <p id="managed-password-help" class="mt-1 text-xs text-gray-300"
+                           x-text="'Minimal ' + (passwordManagementRole === 'member' ? 8 : 4) + ' karakter.'"></p>
+                    </div>
+                    <div>
+                        <label for="managed-password-confirm" class="mb-1 block text-sm font-medium text-gray-200">Konfirmasi password baru</label>
+                        <input id="managed-password-confirm" x-model="passwordManagementConfirm" type="password" autocomplete="new-password"
+                               maxlength="100" required :disabled="isSavingManagedPassword" class="account-field">
+                    </div>
+                    <p class="text-xs text-gray-300">Sesi akun yang dipilih akan berakhir setelah password disimpan.</p>
+                    <p x-show="passwordManagementError" x-text="passwordManagementError"
+                       class="rounded-lg border border-red-700 bg-red-950/40 px-3 py-2 text-sm text-red-100" role="alert"></p>
+                    <div class="flex justify-end gap-3">
                         <button @click="closePasswordManagementModal()"
-                                type="button"
-                                class="px-3 py-2 md:px-4 md:py-2 bg-gray-700 hover:bg-gray-600 rounded-lg transition-colors">
+                                type="button" :disabled="isSavingManagedPassword"
+                                class="rounded-lg bg-gray-700 px-4 py-2 text-sm font-semibold hover:bg-gray-600 disabled:opacity-60">
                             Batal
                         </button>
-                        <button @click="updateManagedPassword()"
-                                type="button"
-                                class="px-3 py-2 md:px-4 md:py-2 bg-yellow-700 hover:bg-yellow-800 text-white rounded-lg transition-colors">
-                            Simpan
-                        </button>
+                        <button type="submit"
+                                :disabled="isSavingManagedPassword || (passwordManagementRole === 'member' && !passwordManagementUsername)"
+                                class="rounded-lg bg-yellow-700 px-4 py-2 text-sm font-semibold text-white hover:bg-yellow-800 disabled:cursor-not-allowed disabled:opacity-60"
+                                x-text="isSavingManagedPassword ? 'Menyimpan…' : 'Simpan password'"></button>
                     </div>
-                </div>
+                </form>
             </div>
         </div>
 

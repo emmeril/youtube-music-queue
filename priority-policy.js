@@ -1,21 +1,27 @@
 'use strict';
 
-const ADMIN_PRIORITY_LIMIT = 3;
+const DIVISION_QUEUE_LIMIT = 5;
+const DAILY_PRIORITY_CREDIT_LIMIT = 3;
+const GLOBAL_PRIORITY_LIMIT = 5;
+const priorityDateFormat = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' });
 
-function getPriorityStatus(role, queue) {
-  const priorityCount = Array.isArray(queue)
-    ? queue.filter((request) => Boolean(request?.isPriority)).length
-    : 0;
-  const limit = role === 'admin' ? ADMIN_PRIORITY_LIMIT : null;
+function getPriorityDay(now = new Date(Date.now())) {
+  return priorityDateFormat.format(now);
+}
+
+function getPriorityStatus(queue) {
+  const priorityCount = queue.filter((request) => request.isPriority).length;
 
   return {
-    allowed: limit === null || priorityCount < limit,
+    allowed: priorityCount < GLOBAL_PRIORITY_LIMIT,
     priorityCount,
-    limit
+    limit: GLOBAL_PRIORITY_LIMIT
   };
 }
 
 module.exports = {
-  ADMIN_PRIORITY_LIMIT,
+  DIVISION_QUEUE_LIMIT,
+  DAILY_PRIORITY_CREDIT_LIMIT,
+  getPriorityDay,
   getPriorityStatus
 };

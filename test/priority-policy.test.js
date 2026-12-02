@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { ADMIN_PRIORITY_LIMIT, getPriorityStatus } = require('../priority-policy');
+const { getPriorityStatus, getPriorityDay } = require('../priority-policy');
 
 function queueWithPriorityCount(count) {
   return Array.from({ length: count }, (_, index) => ({
@@ -11,30 +11,15 @@ function queueWithPriorityCount(count) {
   }));
 }
 
-test('admin can add priority songs below the limit', () => {
-  const status = getPriorityStatus('admin', queueWithPriorityCount(ADMIN_PRIORITY_LIMIT - 1));
+test('five priority songs fill the global slots available to other accounts', () => {
+  const available = getPriorityStatus(queueWithPriorityCount(4));
+  const full = getPriorityStatus([...queueWithPriorityCount(5), { isPriority: false }]);
 
-  assert.equal(status.allowed, true);
-  assert.equal(status.priorityCount, 2);
-  assert.equal(status.limit, ADMIN_PRIORITY_LIMIT);
+  assert.deepEqual(available, { allowed: true, priorityCount: 4, limit: 5 });
+  assert.deepEqual(full, { allowed: false, priorityCount: 5, limit: 5 });
 });
 
-test('admin cannot add more than three queued priority songs', () => {
-  const queue = [
-    ...queueWithPriorityCount(ADMIN_PRIORITY_LIMIT),
-    { id: 'regular-1', isPriority: false }
-  ];
-  const status = getPriorityStatus('admin', queue);
-
-  assert.equal(status.allowed, false);
-  assert.equal(status.priorityCount, ADMIN_PRIORITY_LIMIT);
-  assert.equal(status.limit, ADMIN_PRIORITY_LIMIT);
-});
-
-test('super admin has no priority limit', () => {
-  const status = getPriorityStatus('super', queueWithPriorityCount(10));
-
-  assert.equal(status.allowed, true);
-  assert.equal(status.priorityCount, 10);
-  assert.equal(status.limit, null);
+test('the priority credit date changes at midnight in Jakarta', () => {
+  assert.equal(getPriorityDay(new Date('2026-12-01T16:59:59Z')), '2026-12-01');
+  assert.equal(getPriorityDay(new Date('2026-12-01T17:00:00Z')), '2026-12-02');
 });

@@ -1,0 +1,289 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
+const fs = require('node:fs/promises');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { setTimeout: sleep } = require('node:timers/promises');
+const { test } = require('node:test');
+const { Database } = require('sqlite3');
+
+const root = path.resolve(__dirname, '..');
+const password = 'Test password 123';
+const adminPassword = 'Test admin password';
+const beforeMidnight = Date.parse('2026-12-01T16:59:59Z');
+const afterMidnight = beforeMidnight + 1000;
+
+async function testServer(t) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'music-queue-test-'));
+  let child;
+  async function stop() {
+    if (!child || child.exitCode !== null) return;
+    const exited = once(child, 'exit');
+    child.kill();
+    await exited;
+  }
+  t.after(async () => {
+    await stop();
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  await fs.symlink(path.join(root, 'node_modules'), path.join(directory, 'node_modules'), 'dir');
+  await fs.cp(path.join(root, 'public'), path.join(directory, 'public'), { recursive: true });
+  for (const file of ['server.js', 'server-utils.js', 'priority-policy.js', 'fair-random.js', 'gemini-song-normalizer.js']) {
+    await fs.copyFile(path.join(root, file), path.join(directory, file));
+  }
+  await fs.mkdir(path.join(directory, 'data'));
+  const clockPath = path.join(directory, 'clock');
+  async function setClock(time) {
+    await fs.writeFile(clockPath + '.next', String(time));
+    await fs.rename(clockPath + '.next', clockPath);
+  }
+  await setClock(beforeMidnight);
+  await fs.writeFile(path.join(directory, 'clock.cjs'),
+    "Date.now = () => Number(require('node:fs').readFileSync(process.env.TEST_CLOCK, 'utf8'));");
+
+  const reservation = net.createServer().listen(0, '127.0.0.1');
+  await once(reservation, 'listening');
+  const { port } = reservation.address();
+  await new Promise((resolve) => reservation.close(resolve));
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  async function start() {
+    let log = '';
+    child = spawn(process.execPath, ['--require', './clock.cjs', 'server.js'], {
+      cwd: directory,
+      env: {
+        ...process.env,
+        PORT: String(port),
+        ADMIN_PASSWORD: adminPassword,
+        SUPER_ADMIN_PASSWORD: password,
+        BRIDGE_TOKEN: 'test-bridge',
+        GEMINI_API_KEY: '',
+        GOOGLE_API_KEY: '',
+        TEST_CLOCK: clockPath
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    child.stdout.on('data', (chunk) => { log += chunk; });
+    child.stderr.on('data', (chunk) => { log += chunk; });
+    for (let attempt = 0; attempt < 150 && child.exitCode === null; attempt++) {
+      const response = await fetch(`${baseUrl}/health`).catch(() => null);
+      if (response?.ok) return;
+      await sleep(30);
+    }
+    assert.fail(`Server failed to start\n${log}`);
+  }
+
+  async function api(url, { token, body, method = body ? 'POST' : 'GET', bridge = false } = {}) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (token) headers['x-admin-token'] = token;
+    if (bridge) headers['x-bridge-token'] = 'test-bridge';
+    const response = await fetch(baseUrl + url, { method, headers, body: JSON.stringify(body) });
+    return { status: response.status, data: response.status === 204 ? null : await response.json() };
+  }
+
+  async function sql(statement) {
+    const db = new Database(path.join(directory, 'data', 'database.sqlite'));
+    try {
+      await new Promise((resolve, reject) => db.exec(statement, (error) => error ? reject(error) : resolve()));
+    } finally {
+      await new Promise((resolve, reject) => db.close((error) => error ? reject(error) : resolve()));
+    }
+  }
+  await start();
+  return { api, start, stop, setClock, sql };
+}
+
+test('accounts share division queue space and keep separate daily priority credits', async (t) => {
+  const { api, stop, start, setClock, sql } = await testServer(t);
+  const register = (username, division, name = username) =>
+    api('/auth/register', { body: { name, division, username, password } });
+  const login = (username) => api('/auth/login', { body: { username, password } });
+  const superLogin = () => api('/admin/login', { body: { password } });
+  const queue = async (token) => (await api('/queue-info', { token })).data;
+  const add = (token, title, artist, isPriority = false) =>
+    api('/request-song', { token, body: { title, artist, isPriority } });
+  const promote = (token, id) => api(`/request-priority/${id}`, { token, method: 'POST' });
+  const remove = (token, id) => api(`/remove-request/${id}`, { token, method: 'DELETE' });
+  const fixtures = [
+    ['Yellow', 'Coldplay'], ['Bad Guy', 'Billie Eilish'], ['Hati-Hati di Jalan', 'Tulus'],
+    ['Hampa', 'Ari Lasso'], ['No Surprises', 'Radiohead'], ['Toxic', 'Britney Spears'],
+    ['Cinta Ini Membunuhku', 'DMasiv'], ['Bento', 'Iwan Fals'], ['Pupus', 'Dewa 19']
+  ];
+
+  const firstRegistration = await register('Rina.Office', 'office', 'Rina');
+  assert.equal(firstRegistration.status, 201);
+  const a = firstRegistration.data.token;
+  assert.equal((await register('rina.office', 'QC')).data.error.code, 'USERNAME_TAKEN');
+  assert.equal((await register('bad-division', 'super')).data.error.code, 'INVALID_DIVISION');
+  assert.equal((await login('RINA.OFFICE')).status, 200);
+  assert.equal((await api('/admin/status', { token: a })).data.isAdmin, false);
+  assert.equal((await api('/get-request', { token: a })).status, 403);
+  assert.equal((await add(null, ...fixtures[0])).status, 401);
+
+  const b = (await register('budi', 'office')).data.token;
+  const c = (await register('citra', 'QC')).data.token;
+  const d = (await register('desi', 'operator')).data.token;
+  const admin = (await superLogin()).data.token;
+
+  const firstThree = await Promise.all(fixtures.slice(0, 3).map((song) => add(a, ...song, true)));
+  assert.deepEqual(firstThree.map(({ status }) => status), [200, 200, 200]);
+  assert.equal((await queue(a)).priorityCredit.remaining, 0);
+  assert.equal((await queue(b)).priorityCredit.remaining, 3);
+  assert.equal((await add(a, ...fixtures[3], true)).data.error.code, 'PRIORITY_CREDIT_EXHAUSTED');
+  assert.equal((await add(b, ...fixtures[3], true)).status, 200);
+
+  const competing = await Promise.all([add(c, ...fixtures[4], true), add(d, ...fixtures[5], true)]);
+  assert.deepEqual(competing.map(({ status }) => status).sort(), [200, 409]);
+  const failedIndex = competing.findIndex(({ status }) => status === 409);
+  assert.equal(competing[failedIndex].data.error.code, 'GLOBAL_PRIORITY_LIMIT_REACHED');
+  assert.equal((await queue(failedIndex === 0 ? c : d)).priorityCredit.remaining, 3);
+  const sixthPriority = await api('/admin/request-first', {
+    token: admin, body: { title: fixtures[8][0], artist: fixtures[8][1] }
+  });
+  assert.equal(sixthPriority.status, 200);
+  const adminPending = await add(admin, ...fixtures[7]);
+  assert.equal((await promote(admin, adminPending.data.request.id)).status, 200);
+  assert.equal((await queue(admin)).priorityCount, 7);
+  assert.equal((await add(failedIndex === 0 ? c : d, ...fixtures[failedIndex + 4], true)).data.error.code,
+    'GLOBAL_PRIORITY_LIMIT_REACHED');
+  assert.equal((await remove(admin, sixthPriority.data.request.id)).status, 200);
+  assert.equal((await remove(admin, adminPending.data.request.id)).status, 200);
+
+  const pending = await add(b, ...fixtures[6]);
+  assert.equal(pending.status, 200);
+  assert.equal((await add(b, ...fixtures[7])).data.error.code, 'DIVISION_QUEUE_LIMIT_REACHED');
+  assert.deepEqual((await queue(a)).divisionQuota, { division: 'office', queueCount: 5, queueLimit: 5 });
+  const id = pending.data.request.id;
+  assert.equal((await promote(a, id)).data.error.code, 'REQUEST_OWNER_REQUIRED');
+  assert.equal((await promote(b, id)).data.error.code, 'GLOBAL_PRIORITY_LIMIT_REACHED');
+  assert.equal((await remove(a, id)).data.error.code, 'REQUEST_OWNER_REQUIRED');
+  assert.equal((await remove(null, id)).status, 401);
+
+  const firstId = firstThree[0].data.request.id;
+  assert.equal((await remove(a, firstId)).status, 200);
+  const updatedQueue = await queue(a);
+  assert.equal(updatedQueue.queue.some((request) => request.id === firstId), false);
+  assert.equal(updatedQueue.divisionQuota.queueCount, 4);
+  assert.equal(updatedQueue.priorityCount, 4);
+  assert.equal(updatedQueue.priorityCredit.remaining, 0);
+  await sql(`CREATE TRIGGER fail_credit BEFORE INSERT ON MemberPriorityCredits
+    WHEN NEW.username = 'budi' BEGIN SELECT RAISE(ABORT, 'test credit rollback'); END;`);
+  assert.equal((await promote(b, id)).status, 500);
+  assert.equal((await queue(b)).queue.find((request) => request.id === id).isPriority, false);
+  assert.equal((await queue(b)).priorityCredit.remaining, 2);
+  await sql('DROP TRIGGER fail_credit;');
+  assert.equal((await promote(b, id)).status, 200);
+  assert.equal((await promote(b, id)).status, 200);
+  assert.equal((await queue(b)).priorityCredit.remaining, 1);
+  assert.equal((await queue(b)).queue.find((request) => request.id === id).isOwnRequest, true);
+  assert.equal((await queue()).queue.find((request) => request.id === id).requester, undefined);
+  assert.deepEqual((await queue(admin)).queue.find((request) => request.id === id).requester,
+    { username: 'budi', name: 'budi', division: 'office' });
+
+  const playing = await api('/get-request', { bridge: true });
+  assert.equal(playing.status, 200);
+  assert.equal((await queue(a)).currentRequest.isOwnRequest, true);
+  assert.equal((await remove(a, playing.data.id)).status, 404);
+  assert.equal((await queue(a)).currentRequest.id, playing.data.id);
+  assert.equal((await queue(a)).priorityCount, 4);
+  await stop();
+  await start();
+  const aAfterRestart = (await login('rina.office')).data.token;
+  const restoredQueue = await queue(aAfterRestart);
+  assert.equal(restoredQueue.priorityCredit.remaining, 0);
+  assert.equal(restoredQueue.queue.some((request) => request.id === firstId), false);
+  assert.equal((await queue((await login('budi')).data.token)).priorityCredit.remaining, 1);
+  await setClock(afterMidnight);
+  assert.equal((await queue(aAfterRestart)).priorityCredit.remaining, 3);
+  assert.equal((await add(aAfterRestart, ...fixtures[7], true)).status, 200);
+  assert.equal((await queue(aAfterRestart)).priorityCredit.remaining, 2);
+});
+
+test('the queue accepts the 200th song and blocks the 201st', async (t) => {
+  const { api, sql, stop, start } = await testServer(t);
+  await stop();
+  await sql(`ALTER TABLE Requests DROP COLUMN requester;
+  INSERT INTO AppStates (key, stats, createdAt, updatedAt) VALUES (
+    'state', '{"_queueSettings":{"requestSchedule":{"enabled":true,"startTime":"00:00","endTime":"00:01"}}}',
+    '2026-01-01', '2026-01-01'
+  ) ON CONFLICT(key) DO UPDATE SET stats = excluded.stats;
+  WITH RECURSIVE counter(n) AS (
+    SELECT 1 UNION ALL SELECT n + 1 FROM counter WHERE n < 199
+  )
+  INSERT INTO Requests (id, query, time, title, artist, queueOrder, createdAt, updatedAt)
+  SELECT 'legacy-' || n, 'Stored Song ' || n || ' - Legacy Band', 0, 'Stored Song ' || n,
+    'Legacy Band', n, '2026-01-01', '2026-01-01' FROM counter;`);
+  await start();
+  const admin = (await api('/admin/login', { body: { password } })).data.token;
+  const member = (await api('/auth/register', {
+    body: { name: 'Rina', division: 'finishing', username: 'rina', password }
+  })).data.token;
+  const add = (title) => api('/request-song', { token: member, body: { title, artist: 'Coldplay' } });
+
+  const lastSong = await add('Yellow');
+  assert.equal(lastSong.status, 200);
+  assert.equal(lastSong.data.queueLimit, 200);
+  assert.equal(lastSong.data.remainingSlots, 0);
+  assert.equal((await add('Clocks')).data.error.code, 'QUEUE_FULL');
+  const { data } = await api('/queue-info', { token: admin });
+  assert.equal(data.queue[0].requester, null);
+  assert.equal(data.queue.length, 200);
+  assert.equal(data.requestSchedule, undefined);
+});
+
+test('Super Admin can reset a division account password and revoke only that account’s sessions', async (t) => {
+  const { api, start, stop } = await testServer(t);
+  const register = (username, name) =>
+    api('/auth/register', { body: { name, division: 'QC', username, password } });
+  const login = (username, loginPassword = password) =>
+    api('/auth/login', { body: { username, password: loginPassword } });
+  const adminLogin = async (loginPassword) =>
+    (await api('/admin/login', { body: { password: loginPassword } })).data.token;
+  const sessionStatus = (token) => api('/auth/session', { token });
+  const reset = (token, username, newPassword) =>
+    api('/admin/set-password', { token, body: { role: 'member', username, password: newPassword } });
+
+  const rina = (await register('rina', 'Rina')).data.token;
+  const rinaOtherSession = (await login('rina')).data.token;
+  const budi = (await register('budi', 'Budi')).data.token;
+  const admin = await adminLogin(adminPassword);
+  const superAdmin = await adminLogin(password);
+  const newPassword = 'Pengganti password 456';
+
+  for (const token of [rina, admin, null]) {
+    assert.equal((await api('/admin/members', { token })).status, 403);
+    assert.equal((await reset(token, 'rina', newPassword)).status, 403);
+  }
+  const accounts = await api('/admin/members', { token: superAdmin });
+  assert.deepEqual(accounts.data.members, [
+    { username: 'budi', name: 'Budi', division: 'QC' },
+    { username: 'rina', name: 'Rina', division: 'QC' }
+  ]);
+  assert.equal((await reset(superAdmin, '', newPassword)).status, 400);
+  assert.equal((await reset(superAdmin, 'missing', newPassword)).status, 404);
+  assert.equal((await reset(superAdmin, 'rina', 'singkat')).status, 400);
+  assert.equal((await sessionStatus(rina)).status, 200);
+
+  assert.equal((await api('/request-song', {
+    token: rina, body: { title: 'Yellow', artist: 'Coldplay', isPriority: true }
+  })).status, 200);
+  assert.equal((await reset(superAdmin, 'RINA', newPassword)).status, 200);
+  assert.equal((await sessionStatus(rina)).status, 401);
+  assert.equal((await sessionStatus(rinaOtherSession)).status, 401);
+  assert.equal((await sessionStatus(budi)).status, 200);
+  assert.equal((await sessionStatus(superAdmin)).status, 200);
+  assert.equal((await login('rina')).status, 401);
+
+  await stop();
+  await start();
+  assert.equal((await login('rina')).status, 401);
+  const rinaAfterReset = await login('rina', newPassword);
+  assert.equal(rinaAfterReset.status, 200);
+  const { data } = await api('/queue-info', { token: rinaAfterReset.data.token });
+  assert.equal(data.priorityCredit.remaining, 2);
+  assert.equal(data.queue[0].isOwnRequest, true);
+});

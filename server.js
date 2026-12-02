@@ -4,16 +4,14 @@ const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { Sequelize, DataTypes } = require('sequelize');
+const { Sequelize, DataTypes, UniqueConstraintError } = require('sequelize');
 const { normalizeSongWithGemini, DEFAULT_MODEL: DEFAULT_GEMINI_MODEL } = require('./gemini-song-normalizer');
 const {
-  DEFAULT_REQUEST_SCHEDULE,
-  DEFAULT_REQUEST_TIMEZONE,
-  getRequestScheduleStatus,
-  normalizeRequestSchedule,
-  validateRequestSchedule
-} = require('./request-schedule');
-const { getPriorityStatus } = require('./priority-policy');
+  DIVISION_QUEUE_LIMIT,
+  DAILY_PRIORITY_CREDIT_LIMIT,
+  getPriorityDay,
+  getPriorityStatus
+} = require('./priority-policy');
 const {
   calculateMatchConfidence,
   generateSessionToken,
@@ -44,7 +42,10 @@ const INDEX_HTML = fs
   .replaceAll('__UI_ASSET_VERSION__', UI_ASSET_VERSION);
 
 // Konstanta
-const QUEUE_LIMIT = 100;
+const QUEUE_LIMIT = 200;
+const DIVISIONS = ['office', 'operator', 'leadear', 'QC', 'finishing'];
+const MEMBER_PASSWORD_MIN_LENGTH = 8;
+const USERNAME_PATTERN = /^[a-z0-9_.-]{3,32}$/;
 const MAX_REQUESTS_PER_ARTIST = 3;
 const ADMIN_DB_PASSWORD = process.env.ADMIN_PASSWORD || null;
 const SUPER_ADMIN_DB_PASSWORD = process.env.SUPER_ADMIN_PASSWORD || null;
@@ -61,9 +62,10 @@ const DEFAULT_UNKNOWN_ARTIST = 'Unknown Artist';
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
 const GEMINI_TIMEOUT_MS = Number.parseInt(process.env.GEMINI_TIMEOUT_MS || '15000', 10);
-const REQUEST_TIMEZONE = process.env.REQUEST_TIMEZONE || DEFAULT_REQUEST_TIMEZONE;
-
-const adminSessions = new Map();
+const sessions = new Map();
+const memberAuthTails = new Map();
+const memberPriorityUsage = new Map();
+let queueMutationTail = Promise.resolve();
 let lastUpdateSignature = null;
 let lastUpdateAt = 0;
 
@@ -93,6 +95,7 @@ const Request = sequelize.define('Request', {
   originalQuery: { type: DataTypes.STRING },
   isPriority: { type: DataTypes.BOOLEAN, defaultValue: false },
   addedByAdmin: { type: DataTypes.BOOLEAN, defaultValue: false },
+  requester: { type: DataTypes.JSON },
   fairRandomCategory: { type: DataTypes.STRING, allowNull: false, defaultValue: DEFAULT_FAIR_RANDOM_PROFILE.category },
   fairRandomWeight: { type: DataTypes.INTEGER, allowNull: false, defaultValue: DEFAULT_FAIR_RANDOM_PROFILE.weight },
   fairRandomSource: { type: DataTypes.STRING, allowNull: false, defaultValue: DEFAULT_FAIR_RANDOM_PROFILE.source },
@@ -125,10 +128,29 @@ const AdminCredential = sequelize.define('AdminCredential', {
   updatedAtMs: { type: DataTypes.INTEGER, allowNull: false }
 });
 
+const Member = sequelize.define('Member', {
+  username: { type: DataTypes.STRING, primaryKey: true },
+  name: { type: DataTypes.STRING, allowNull: false },
+  division: { type: DataTypes.STRING, allowNull: false },
+  password: { type: DataTypes.STRING, allowNull: false }
+});
+
+const MemberPriorityCredit = sequelize.define('MemberPriorityCredit', {
+  username: { type: DataTypes.STRING, primaryKey: true },
+  day: { type: DataTypes.STRING, allowNull: false },
+  used: { type: DataTypes.INTEGER, allowNull: false }
+});
+
 // Middleware
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+app.use((req, res, next) => {
+  if (req.headers['x-admin-token'] || req.path.startsWith('/auth/') || req.path === '/admin/login') {
+    res.set('Cache-Control', 'private, no-store');
+  }
+  next();
+});
 app.get(['/', '/index.html'], (req, res) => {
   res.set({
     'Cache-Control': 'no-store, no-cache, must-revalidate',
@@ -149,28 +171,53 @@ app.use(express.static(PUBLIC_DIR, {
 }));
 
 // Middleware admin dengan sliding expiration
-function validateAdminSession(sessionToken, refreshLabel = 'Admin') {
+function validateSession(sessionToken) {
   if (!sessionToken) {
     return { ok: false, reason: 'unauthorized' };
   }
 
-  const session = adminSessions.get(sessionToken);
+  const session = sessions.get(sessionToken);
   if (!session) {
     return { ok: false, reason: 'unauthorized' };
   }
 
   if (Date.now() > session.expires) {
-    adminSessions.delete(sessionToken);
+    sessions.delete(sessionToken);
     return { ok: false, reason: 'expired' };
   }
 
   const remaining = session.expires - Date.now();
   if (remaining < SESSION_REFRESH_THRESHOLD) {
     session.expires = Date.now() + SESSION_DURATION;
-    console.log(`[SESSION] ${refreshLabel} session extended, new expiry: ${new Date(session.expires).toLocaleString()}`);
   }
 
   return { ok: true, session };
+}
+
+function validateAdminSession(sessionToken) {
+  const validation = validateSession(sessionToken);
+  return validation.session?.role === 'member' ? { ok: false, reason: 'unauthorized' } : validation;
+}
+
+function startSession(res, role, account = null) {
+  const token = generateSessionToken();
+  const expires = Date.now() + SESSION_DURATION;
+  sessions.set(token, { role, account, expires });
+  return res.json({ success: true, token, role, account, expiresIn: SESSION_DURATION, expiresAt: expires });
+}
+
+function getViewer(req) {
+  return validateSession(req.headers['x-admin-token']).session;
+}
+
+async function requireRequester(req, res, next) {
+  const password = req.headers['x-admin-password'];
+  const validation = password ? await validateAdminPassword(password) : validateSession(req.headers['x-admin-token']);
+  if (!validation.ok) {
+    return sendError(res, 401, 'LOGIN_REQUIRED', 'Masuk untuk melanjutkan');
+  }
+  req.requestSession = validation.session;
+  next();
 }
 
 async function validateAdminPassword(password, requiredRole = null) {
@@ -231,7 +278,7 @@ async function requireAdmin(req, res, next) {
   const tokenHeader = req.headers['x-admin-token'];
   const validation = passwordHeader
     ? await validateAdminPassword(passwordHeader)
-    : validateAdminSession(tokenHeader, 'Admin');
+    : validateAdminSession(tokenHeader);
 
   if (!validation.ok) {
     return validation.reason === 'expired' ? sendAdminExpired(res) : sendAdminDenied(res);
@@ -253,7 +300,7 @@ async function requireBridgeClient(req, res, next) {
   const tokenHeader = req.headers['x-admin-token'];
   const validation = passwordHeader
     ? await validateAdminPassword(passwordHeader)
-    : validateAdminSession(tokenHeader, 'Bridge client');
+    : validateAdminSession(tokenHeader);
 
   if (!validation.ok) {
     return validation.reason === 'expired'
@@ -273,11 +320,11 @@ async function requireBridgeClient(req, res, next) {
   return next();
 }
 
-function clearAdminSessionsByRole(role) {
+function clearSessions(matches) {
   let clearedCount = 0;
-  for (const [token, session] of adminSessions.entries()) {
-    if (session?.role === role) {
-      adminSessions.delete(token);
+  for (const [token, session] of sessions.entries()) {
+    if (matches(session)) {
+      sessions.delete(token);
       clearedCount++;
     }
   }
@@ -289,7 +336,7 @@ async function requireSuperAdmin(req, res, next) {
   const tokenHeader = req.headers['x-admin-token'];
   const validation = passwordHeader
     ? await validateAdminPassword(passwordHeader, 'super')
-    : validateAdminSession(tokenHeader, 'Super admin');
+    : validateAdminSession(tokenHeader);
 
   if (!validation.ok) {
     if (validation.reason === 'expired') {
@@ -344,7 +391,6 @@ let state = {
     totalPlayTime: 0
   },
   randomQueueEnabled: false,
-  requestSchedule: { ...DEFAULT_REQUEST_SCHEDULE },
   songEndTimeout: null,
   requestStartTime: 0,
   originalLockDuration: 0
@@ -472,7 +518,7 @@ async function releasePlaybackAndFinalizeRequest(status, extraFields = {}) {
   resetRequestLockState();
   stopCurrentPlayback();
   await finalizeAndArchiveActiveRequest(status, extraFields);
-  await saveRequests();
+  await saveAppState();
 }
 
 function scheduleAutoUnlock(lockDuration) {
@@ -486,7 +532,7 @@ function scheduleAutoUnlock(lockDuration) {
         stopCurrentPlayback();
         if (state.activeRequest) {
           finalizeAndArchiveActiveRequest('auto_completed', { autoCompletedAt: now })
-            .then(() => saveRequests())
+            .then(() => saveAppState())
             .catch((error) => console.error('Error archiving auto-completed request:', error));
         } else {
           saveAppState().catch((error) => console.error('Error saving app state after auto-unlock:', error));
@@ -822,12 +868,12 @@ function sendQueueRequestFailure(res, result) {
   });
 }
 
-function validatePasswordPolicy(password, label) {
+function validatePasswordPolicy(password, label, minLength = 4) {
   if (isBlankPassword(password)) {
     return { ok: false, status: 400, code: 'PASSWORD_REQUIRED', message: `Password ${label} diperlukan` };
   }
-  if (password.length < 4) {
-    return { ok: false, status: 400, code: 'PASSWORD_TOO_SHORT', message: `Password ${label} minimal 4 karakter` };
+  if (password.length < minLength) {
+    return { ok: false, status: 400, code: 'PASSWORD_TOO_SHORT', message: `Password ${label} minimal ${minLength} karakter` };
   }
   if (password.length > 100) {
     return { ok: false, status: 400, code: 'PASSWORD_TOO_LONG', message: `Password ${label} maksimal 100 karakter` };
@@ -935,7 +981,7 @@ async function seedEnvAdminCredentials() {
   }
 }
 
-async function ensureRequestFairRandomColumns() {
+async function ensureRequestColumns() {
   const queryInterface = sequelize.getQueryInterface();
   const tableName = Request.getTableName();
   const existingColumns = await queryInterface.describeTable(tableName);
@@ -954,7 +1000,8 @@ async function ensureRequestFairRandomColumns() {
       type: DataTypes.STRING,
       allowNull: false,
       defaultValue: DEFAULT_FAIR_RANDOM_PROFILE.source
-    }
+    },
+    requester: { type: DataTypes.JSON }
   };
 
   for (const [columnName, definition] of Object.entries(requiredColumns)) {
@@ -1000,10 +1047,6 @@ function extractRandomQueueEnabled(statsPayload) {
   return normalizeBoolean(statsPayload._queueSettings?.randomQueueEnabled);
 }
 
-function extractRequestSchedule(statsPayload) {
-  return normalizeRequestSchedule(statsPayload?._queueSettings?.requestSchedule);
-}
-
 function sanitizeStats(statsPayload) {
   const safeStats = statsPayload && typeof statsPayload === 'object' ? { ...statsPayload } : {};
   delete safeStats._queueSettings;
@@ -1018,8 +1061,7 @@ function buildPersistedStats() {
   return {
     ...state.stats,
     _queueSettings: {
-      randomQueueEnabled: state.randomQueueEnabled,
-      requestSchedule: state.requestSchedule
+      randomQueueEnabled: state.randomQueueEnabled
     }
   };
 }
@@ -1041,56 +1083,93 @@ function getRandomQueueMeta() {
   };
 }
 
-function getPublicRequestScheduleStatus(now = new Date()) {
-  return getRequestScheduleStatus(state.requestSchedule, {
-    now,
-    timeZone: REQUEST_TIMEZONE
-  });
+function withQueueMutation(work) {
+  const result = queueMutationTail.then(work);
+  queueMutationTail = result.catch(() => {});
+  return result;
 }
 
-async function getOptionalAdminRole(req) {
-  const passwordHeader = req.headers['x-admin-password'];
-  if (passwordHeader) {
-    const validation = await validateAdminPassword(passwordHeader);
-    return validation.ok ? validation.session.role : null;
-  }
-
-  const tokenHeader = req.headers['x-admin-token'];
-  const validation = validateAdminSession(tokenHeader, 'Request schedule bypass');
-  return validation.ok ? validation.session.role : null;
+function serializeQueueMutation(handler) {
+  return (req, res) => withQueueMutation(() => handler(req, res));
 }
 
-function insertRequestIntoQueue(newRequest, position) {
-  if (position === 'first') {
-    state.requestQueue.unshift(newRequest);
-    return 1;
-  }
-
-  if (!state.randomQueueEnabled) {
-    state.requestQueue.push(newRequest);
-    return state.requestQueue.length;
-  }
-
-  // Fair random mode: preserve the relative order of requests that are already queued.
-  // New regular requests join after the existing non-priority block instead of cutting in line.
-  const insertIndex = state.requestQueue.length;
-  state.requestQueue.splice(insertIndex, 0, newRequest);
-  return insertIndex + 1;
+function getDivisionQuota(division) {
+  return {
+    division,
+    queueCount: state.requestQueue.filter((request) => request.requester?.division === division).length,
+    queueLimit: DIVISION_QUEUE_LIMIT
+  };
 }
 
-function pickNextQueueRequest() {
-  if (state.requestQueue.length === 0) return null;
+function getPriorityCredit(username, day = getPriorityDay()) {
+  const usage = memberPriorityUsage.get(username);
+  const creditsUsed = usage?.day === day ? usage.used : 0;
+  return {
+    remaining: DAILY_PRIORITY_CREDIT_LIMIT - creditsUsed,
+    limit: DAILY_PRIORITY_CREDIT_LIMIT
+  };
+}
 
-  const priorityIndex = state.requestQueue.findIndex((request) => request.isPriority);
+function checkPriority(session) {
+  if (session.role === 'super') return {};
+
+  const { allowed, priorityCount, limit } = getPriorityStatus(state.requestQueue);
+  if (!allowed) {
+    return {
+      success: false,
+      status: 409,
+      code: 'GLOBAL_PRIORITY_LIMIT_REACHED',
+      error: `Slot prioritas penuh. Maksimal ${limit} lagu prioritas di antrean.`,
+      priorityCount,
+      limit
+    };
+  }
+
+  const username = session.account?.username;
+  if (!username) return {};
+  const day = getPriorityDay();
+  const { remaining } = getPriorityCredit(username, day);
+  if (remaining <= 0) {
+    return {
+      success: false,
+      status: 429,
+      code: 'PRIORITY_CREDIT_EXHAUSTED',
+      error: 'Kredit prioritas akun habis. Jatah diisi ulang pukul 00.00 WIB.',
+      limit: DAILY_PRIORITY_CREDIT_LIMIT
+    };
+  }
+  return { credit: { username, day, used: DAILY_PRIORITY_CREDIT_LIMIT - remaining + 1 } };
+}
+
+function isRequestOwner(request, session) {
+  return Boolean(session?.account && request.requester?.username === session.account.username);
+}
+
+function serializeRequest(request, viewer) {
+  if (!request) return null;
+  const { requester, ...fields } = request;
+  if (viewer?.role === 'super') {
+    return { ...fields, requester: requester || null };
+  }
+  if (viewer?.account) {
+    return { ...fields, isOwnRequest: isRequestOwner(request, viewer) };
+  }
+  return fields;
+}
+
+function pickNextQueueRequest(queue) {
+  if (queue.length === 0) return null;
+
+  const priorityIndex = queue.findIndex((request) => request.isPriority);
   if (priorityIndex !== -1) {
-    return state.requestQueue.splice(priorityIndex, 1)[0];
+    return queue.splice(priorityIndex, 1)[0];
   }
 
   if (!state.randomQueueEnabled) {
-    return state.requestQueue.shift();
+    return queue.shift();
   }
 
-  const weightedCandidates = state.requestQueue
+  const weightedCandidates = queue
     .map((request, index) => ({ request, index }))
     .sort((left, right) => {
       if (left.request.time !== right.request.time) {
@@ -1105,7 +1184,7 @@ function pickNextQueueRequest() {
   );
   const selectedCandidateIndex = pickWeightedIndex(selectionWeights);
   const selectedQueueIndex = weightedCandidates[selectedCandidateIndex].index;
-  return state.requestQueue.splice(selectedQueueIndex, 1)[0];
+  return queue.splice(selectedQueueIndex, 1)[0];
 }
 
 function getCurrentLockProgress(now = Date.now()) {
@@ -1212,7 +1291,7 @@ function createRequestObject(query, ip, userAgent, isPriority = false, addedByAd
 }
 
 // Fungsi untuk menambahkan request ke antrian (dengan validasi dan pengecekan duplicate)
-async function addRequestToQueue(query, ip, userAgent, position = 'last', isPriority = false, addedByAdmin = false, songInput = null, adminRole = null) {
+async function addRequestToQueue(query, { ip, userAgent, position, isPriority, songInput, session }) {
   const submittedQuery = normalizeInput(query);
   const parsedSubmittedQuery = parseSongQuery(submittedQuery);
   const submittedTitle = normalizeInput(songInput?.title) || parsedSubmittedQuery.title;
@@ -1271,128 +1350,136 @@ async function addRequestToQueue(query, ip, userAgent, position = 'last', isPrio
     });
   }
   
-  // Cek antrian penuh
-  if (state.requestQueue.length >= QUEUE_LIMIT) {
-    return { success: false, error: `Antrian penuh (maksimal ${QUEUE_LIMIT} lagu).`, queueLimit: QUEUE_LIMIT };
-  }
-  
-  // Cek duplikat di antrian
-  const isDuplicate = state.requestQueue.some((req) => isLikelySameSongQuery(req.query, queryWithOfficial));
-  if (isDuplicate) {
-    return { success: false, error: 'Lagu sudah ada atau sangat mirip dalam antrian' };
-  }
-  
-  // Cek duplikat dengan lagu yang sedang diputar
-  if (state.activeRequest) {
-    if (isLikelySameSongQuery(state.activeRequest.query, queryWithOfficial)) {
-      return { success: false, error: 'Lagu sedang diputar atau sangat mirip' };
+  return withQueueMutation(async () => {
+    const division = session.account?.division;
+
+    // Cek antrian penuh
+    if (state.requestQueue.length >= QUEUE_LIMIT) {
+      return { success: false, error: `Antrian penuh (maksimal ${QUEUE_LIMIT} lagu).`, queueLimit: QUEUE_LIMIT };
     }
-  }
-  
-  // Cek riwayat 10 menit terakhir
-  const tenMinutesAgo = Date.now() - (10 * 60 * 1000);
-  const recentDuplicate = state.history.some((item) => {
-    if (!item.request || item.timestamp <= tenMinutesAgo) return false;
-    return isLikelySameSongQuery(item.request.query || '', queryWithOfficial);
-  });
-  if (recentDuplicate) {
-    return { success: false, error: 'Lagu ini baru saja diputar. Tunggu 10 menit.', cooldown: '10 menit' };
-  }
 
-  // Batas maksimal lagu per artis dalam antrian
-  const sameArtistCount = state.requestQueue.filter((queuedRequest) => {
-    const queuedArtist = queuedRequest.artist || parseSongQuery(queuedRequest.query).artist;
-    return areLikelySameArtist(queuedArtist, parsedQuery.artist);
-  }).length;
-
-  if (sameArtistCount >= MAX_REQUESTS_PER_ARTIST) {
-    return {
-      success: false,
-      error: `Maksimal ${MAX_REQUESTS_PER_ARTIST} lagu untuk artis yang sama dalam antrian`,
-      artist: parsedQuery.artist,
-      limit: MAX_REQUESTS_PER_ARTIST
-    };
-  }
-
-  if (isPriority) {
-    const priorityStatus = getPriorityStatus(adminRole, state.requestQueue);
-    if (!priorityStatus.allowed) {
+    if (division && getDivisionQuota(division).queueCount >= DIVISION_QUEUE_LIMIT) {
       return {
         success: false,
-        status: 409,
-        code: 'ADMIN_PRIORITY_LIMIT_REACHED',
-        error: `Admin hanya dapat memiliki maksimal ${priorityStatus.limit} lagu priority dalam antrean`,
-        limit: priorityStatus.limit,
-        priorityCount: priorityStatus.priorityCount
+        status: 429,
+        code: 'DIVISION_QUEUE_LIMIT_REACHED',
+        error: `Maksimal ${DIVISION_QUEUE_LIMIT} lagu untuk setiap divisi dalam antrean.`,
+        limit: DIVISION_QUEUE_LIMIT
       };
     }
-  }
-  
-  const newRequest = createRequestObject(
-    normalizedQuery,
-    ip,
-    userAgent,
-    isPriority,
-    addedByAdmin,
-    inputQuery,
-    {
-      title: parsedQuery.title,
-      artist: parsedQuery.artist,
-      fairRandom: geminiResult.fairRandom
-    }
-  );
-  
-  const queuePosition = insertRequestIntoQueue(newRequest, position);
-  
-  await saveRequests();
-  
-  const currentRemainingSeconds = Math.ceil(getLockRemainingMs() / 1000);
 
-  return {
-    success: true,
-    request: newRequest,
-    warnings,
-    normalization: {
-      enabled: Boolean(GEMINI_API_KEY),
-      usedGemini: geminiResult.usedGemini,
-      changed: geminiResult.changed,
-      model: geminiResult.usedGemini ? GEMINI_MODEL : null,
-      reason: geminiResult.reason,
-      elapsedMs: geminiElapsedMs,
-      fairRandom: geminiResult.fairRandom
-    },
-    queuePosition,
-    estimatedWait: calculateWaitTime(queuePosition, currentRemainingSeconds),
-    queueLimit: QUEUE_LIMIT,
-    remainingSlots: QUEUE_LIMIT - state.requestQueue.length
-  };
+    // Cek duplikat di antrian
+    const isDuplicate = state.requestQueue.some((req) => isLikelySameSongQuery(req.query, queryWithOfficial));
+    if (isDuplicate) {
+      return { success: false, error: 'Lagu sudah ada atau sangat mirip dalam antrian' };
+    }
+
+    // Cek duplikat dengan lagu yang sedang diputar
+    if (state.activeRequest) {
+      if (isLikelySameSongQuery(state.activeRequest.query, queryWithOfficial)) {
+        return { success: false, error: 'Lagu sedang diputar atau sangat mirip' };
+      }
+    }
+
+    // Cek riwayat 10 menit terakhir
+    const tenMinutesAgo = Date.now() - (10 * 60 * 1000);
+    const recentDuplicate = state.history.some((item) => {
+      if (!item.request || item.timestamp <= tenMinutesAgo) return false;
+      return isLikelySameSongQuery(item.request.query || '', queryWithOfficial);
+    });
+    if (recentDuplicate) {
+      return { success: false, error: 'Lagu ini baru saja diputar. Tunggu 10 menit.', cooldown: '10 menit' };
+    }
+
+    // Batas maksimal lagu per artis dalam antrian
+    const sameArtistCount = state.requestQueue.filter((queuedRequest) => {
+      const queuedArtist = queuedRequest.artist || parseSongQuery(queuedRequest.query).artist;
+      return areLikelySameArtist(queuedArtist, parsedQuery.artist);
+    }).length;
+
+    if (sameArtistCount >= MAX_REQUESTS_PER_ARTIST) {
+      return {
+        success: false,
+        error: `Maksimal ${MAX_REQUESTS_PER_ARTIST} lagu untuk artis yang sama dalam antrian`,
+        artist: parsedQuery.artist,
+        limit: MAX_REQUESTS_PER_ARTIST
+      };
+    }
+
+    const priority = isPriority ? checkPriority(session) : {};
+    if (priority.error) return priority;
+
+    const newRequest = createRequestObject(
+      normalizedQuery,
+      ip,
+      userAgent,
+      isPriority,
+      session.role !== 'member',
+      inputQuery,
+      {
+        title: parsedQuery.title,
+        artist: parsedQuery.artist,
+        fairRandom: geminiResult.fairRandom
+      }
+    );
+    newRequest.requester = session.account || {
+      name: session.role === 'super' ? 'Super Admin' : 'Admin'
+    };
+
+    const nextQueue = [...state.requestQueue];
+    const insertIndex = position === 'first' ? 0
+      : isPriority ? nextQueue.findLastIndex((request) => request.isPriority) + 1
+      : nextQueue.length;
+    nextQueue.splice(insertIndex, 0, newRequest);
+    await saveRequests(nextQueue, { priorityCredit: priority.credit });
+    const queuePosition = insertIndex + 1;
+
+    const currentRemainingSeconds = Math.ceil(getLockRemainingMs() / 1000);
+
+    return {
+      success: true,
+      request: newRequest,
+      warnings,
+      normalization: {
+        enabled: Boolean(GEMINI_API_KEY),
+        usedGemini: geminiResult.usedGemini,
+        changed: geminiResult.changed,
+        model: geminiResult.usedGemini ? GEMINI_MODEL : null,
+        reason: geminiResult.reason,
+        elapsedMs: geminiElapsedMs,
+        fairRandom: geminiResult.fairRandom
+      },
+      queuePosition,
+      estimatedWait: calculateWaitTime(queuePosition, currentRemainingSeconds),
+      queueLimit: QUEUE_LIMIT,
+      remainingSlots: QUEUE_LIMIT - state.requestQueue.length
+    };
+  });
 }
 
 async function handleSongRequestEnqueue(req, res, options = {}) {
   const {
     position = 'last',
     isPriority = false,
-    addedByAdmin = false,
     successMessage = 'Request berhasil ditambahkan',
     logLabel = 'Request added',
     responseQueuePosition = null
   } = options;
 
-  const { query, title, artist } = req.body;
+  const { query, title, artist } = req.body || {};
   if (isBlank(query) && (isBlank(title) || isBlank(artist))) {
     return sendError(res, 400, 'QUERY_REQUIRED', 'Query tidak boleh kosong');
   }
 
-  const result = await addRequestToQueue(
-    query,
-    req.ip,
-    req.headers['user-agent'],
+  const session = req.requestSession || { role: req.adminRole };
+  const result = await addRequestToQueue(query, {
+    ip: req.ip,
+    userAgent: req.headers['user-agent'],
     position,
     isPriority,
-    addedByAdmin,
-    { title, artist },
-    req.adminRole
-  );
+    songInput: { title, artist },
+    session
+  });
 
   if (!result.success) {
     return sendQueueRequestFailure(res, result);
@@ -1404,7 +1491,7 @@ async function handleSongRequestEnqueue(req, res, options = {}) {
   return res.json({
     success: true,
     message: successMessage,
-    request: result.request,
+    request: serializeRequest(result.request, session),
     warnings: result.warnings || [],
     normalization: result.normalization,
     queuePosition: responseQueuePosition ?? result.queuePosition,
@@ -1418,8 +1505,12 @@ async function handleSongRequestEnqueue(req, res, options = {}) {
 async function loadData() {
   try {
     await sequelize.sync();
-    await ensureRequestFairRandomColumns();
+    await ensureRequestColumns();
     await seedEnvAdminCredentials();
+    const credits = await MemberPriorityCredit.findAll({ raw: true, where: { day: getPriorityDay() } });
+    for (const { username, day, used } of credits) {
+      memberPriorityUsage.set(username, { day, used });
+    }
 
     // Load antrian
     const requests = await Request.findAll({ order: [['queueOrder', 'ASC']] });
@@ -1437,6 +1528,7 @@ async function loadData() {
         originalQuery: r.originalQuery,
         isPriority: r.isPriority,
         addedByAdmin: r.addedByAdmin,
+        requester: r.requester,
         fairRandomCategory: fairRandom.category,
         fairRandomWeight: fairRandom.weight,
         fairRandomSource: fairRandom.source
@@ -1450,7 +1542,6 @@ async function loadData() {
       state.requestLockUntil = appState.requestLockUntil || 0;
       state.currentSong = appState.currentSong || state.currentSong;
       state.randomQueueEnabled = extractRandomQueueEnabled(appState.stats);
-      state.requestSchedule = extractRequestSchedule(appState.stats);
       state.stats = sanitizeStats(appState.stats);
       state.requestStartTime = appState.requestStartTime || 0;
       state.originalLockDuration = appState.originalLockDuration || 0;
@@ -1492,8 +1583,6 @@ async function loadData() {
   }
 }
 
-let saveRequestsInFlight = null;
-let saveRequestsPending = false;
 let saveHistoryInFlight = null;
 let saveHistoryPending = false;
 let saveAppStateInFlight = null;
@@ -1551,8 +1640,8 @@ function getPersistenceMetricsSnapshot() {
   };
 }
 
-function getQueueSignature() {
-  return JSON.stringify(state.requestQueue.map((req, index) => ({
+function getQueueSignature(queue = state.requestQueue) {
+  return JSON.stringify(queue.map((req, index) => ({
     id: req.id,
     query: req.query,
     time: req.time,
@@ -1564,6 +1653,7 @@ function getQueueSignature() {
     originalQuery: req.originalQuery,
     isPriority: Boolean(req.isPriority),
     addedByAdmin: Boolean(req.addedByAdmin),
+    requester: req.requester || null,
     fairRandomCategory: req.fairRandomCategory,
     fairRandomWeight: req.fairRandomWeight,
     fairRandomSource: req.fairRandomSource,
@@ -1579,15 +1669,8 @@ function getHistorySignature() {
   })));
 }
 
-function getAppStateSignature() {
-  return JSON.stringify({
-    activeRequest: state.activeRequest,
-    requestLockUntil: state.requestLockUntil,
-    currentSong: state.currentSong,
-    stats: buildPersistedStats(),
-    requestStartTime: state.requestStartTime,
-    originalLockDuration: state.originalLockDuration
-  });
+function getAppStateSignature(payload = buildAppStatePayload()) {
+  return JSON.stringify(payload);
 }
 
 function buildAppStatePayload() {
@@ -1604,30 +1687,31 @@ function buildAppStatePayload() {
 
 async function persistAppStateNow() {
   const startedAt = Date.now();
-  const appStateSignature = getAppStateSignature();
+  const payload = buildAppStatePayload();
+  const appStateSignature = getAppStateSignature(payload);
   if (appStateSignature === lastPersistedAppStateSignature) {
     persistenceMetrics.appState.skipped++;
     return;
   }
 
-  await AppState.upsert(buildAppStatePayload());
+  await AppState.upsert(payload);
 
   persistenceMetrics.appState.executed++;
   recordPersistenceLatency(persistenceMetrics.appState, Date.now() - startedAt);
   lastPersistedAppStateSignature = appStateSignature;
 }
 
-async function persistRequestsNow() {
+async function saveRequests(queue, { priorityCredit, appStatePayload } = {}) {
   const startedAt = Date.now();
-  const queueSignature = getQueueSignature();
-  const appStateSignature = getAppStateSignature();
+  const queueSignature = getQueueSignature(queue);
   if (queueSignature === lastPersistedQueueSignature) {
     persistenceMetrics.requests.skipped++;
-    await saveAppState();
+    if (appStatePayload) await saveAppState();
     return;
   }
+  const appStateSignature = appStatePayload ? getAppStateSignature(appStatePayload) : null;
 
-  const requestsToInsert = state.requestQueue.map((req, index) => {
+  const requestsToInsert = queue.map((req, index) => {
     const fairRandom = getRequestFairRandomProfile(req);
     return {
       id: req.id,
@@ -1641,6 +1725,7 @@ async function persistRequestsNow() {
       originalQuery: req.originalQuery,
       isPriority: req.isPriority || false,
       addedByAdmin: req.addedByAdmin || false,
+      requester: req.requester || null,
       fairRandomCategory: fairRandom.category,
       fairRandomWeight: fairRandom.weight,
       fairRandomSource: fairRandom.source,
@@ -1648,20 +1733,31 @@ async function persistRequestsNow() {
     };
   });
 
-  await sequelize.transaction(async (transaction) => {
-    await Request.destroy({ where: {}, transaction });
+  try {
+    await sequelize.transaction(async (transaction) => {
+      await Request.destroy({ where: {}, transaction });
 
-    if (requestsToInsert.length > 0) {
-      await Request.bulkCreate(requestsToInsert, { transaction });
-    }
+      if (requestsToInsert.length > 0) {
+        await Request.bulkCreate(requestsToInsert, { transaction });
+      }
 
-    await AppState.upsert(buildAppStatePayload(), { transaction });
-  });
+      if (priorityCredit) {
+        await MemberPriorityCredit.upsert(priorityCredit, { transaction });
+      }
+      if (appStatePayload) await AppState.upsert(appStatePayload, { transaction });
+    });
+  } catch (error) {
+    persistenceMetrics.requests.errors++;
+    throw error;
+  }
+
+  state.requestQueue = queue;
+  if (priorityCredit) memberPriorityUsage.set(priorityCredit.username, priorityCredit);
 
   persistenceMetrics.requests.executed++;
   recordPersistenceLatency(persistenceMetrics.requests, Date.now() - startedAt);
   lastPersistedQueueSignature = queueSignature;
-  lastPersistedAppStateSignature = appStateSignature;
+  if (appStateSignature) lastPersistedAppStateSignature = appStateSignature;
 }
 
 async function persistHistoryNow() {
@@ -1691,28 +1787,6 @@ async function persistHistoryNow() {
   persistenceMetrics.history.executed++;
   recordPersistenceLatency(persistenceMetrics.history, Date.now() - startedAt);
   lastPersistedHistorySignature = historySignature;
-}
-
-async function saveRequests() {
-  saveRequestsPending = true;
-  if (!saveRequestsInFlight) {
-    saveRequestsInFlight = (async () => {
-      while (saveRequestsPending) {
-        saveRequestsPending = false;
-        await persistRequestsNow();
-      }
-    })().finally(() => {
-      saveRequestsInFlight = null;
-    });
-  }
-
-  try {
-    await saveRequestsInFlight;
-  } catch (error) {
-    persistenceMetrics.requests.errors++;
-    console.error('Error saving requests:', error);
-    throw error;
-  }
 }
 
 async function saveHistory() {
@@ -1781,6 +1855,82 @@ async function addToHistory(song, request = null) {
 }
 
 // Endpoint API
+function normalizeUsername(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+function withMemberAuth(username, work) {
+  const result = (memberAuthTails.get(username) || Promise.resolve()).then(work);
+  const settled = result.catch(() => {});
+  memberAuthTails.set(username, settled);
+  return result.finally(() => {
+    if (memberAuthTails.get(username) === settled) memberAuthTails.delete(username);
+  });
+}
+
+app.post('/auth/register', async (req, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const division = req.body?.division;
+  const username = normalizeUsername(req.body?.username);
+  const password = normalizePassword(req.body?.password);
+
+  if (!name || name.length > 100 || /[\u0000-\u001f\u007f]/u.test(name)) {
+    return sendError(res, 400, 'INVALID_NAME', 'Nama wajib diisi, maksimal 100 karakter');
+  }
+  if (!DIVISIONS.includes(division)) {
+    return sendError(res, 400, 'INVALID_DIVISION', 'Pilih divisi yang tersedia');
+  }
+  if (!USERNAME_PATTERN.test(username)) {
+    return sendError(res, 400, 'INVALID_USERNAME', 'Username harus 3–32 karakter. Gunakan huruf, angka, titik, garis bawah, atau tanda hubung.');
+  }
+  const validation = validatePasswordPolicy(password, 'akun', MEMBER_PASSWORD_MIN_LENGTH);
+  if (!validation.ok) {
+    return sendError(res, validation.status, validation.code, validation.message);
+  }
+  const account = { username, name, division };
+  try {
+    return await withMemberAuth(username, async () => {
+      await Member.create({ ...account, password: hashPassword(password) });
+      return startSession(res.status(201), 'member', account);
+    });
+  } catch (error) {
+    if (error instanceof UniqueConstraintError) {
+      return sendError(res, 409, 'USERNAME_TAKEN', 'Username sudah dipakai');
+    }
+    return sendInternalError(res, req.path, error);
+  }
+});
+
+app.post('/auth/login', async (req, res) => {
+  const username = normalizeUsername(req.body?.username);
+  const password = normalizePassword(req.body?.password);
+  if (!username || username.length > 32 || isBlankPassword(password) || password.length > 100) {
+    return sendError(res, 400, 'CREDENTIALS_REQUIRED', 'Isi username dan password akun');
+  }
+  try {
+    return await withMemberAuth(username, async () => {
+      const member = await Member.findByPk(username);
+      if (!member || !verifyPassword(password, member.password)) {
+        return sendError(res, 401, 'INVALID_CREDENTIALS', 'Username atau password salah');
+      }
+      return startSession(res, 'member', { username, name: member.name, division: member.division });
+    });
+  } catch (error) {
+    return sendInternalError(res, req.path, error);
+  }
+});
+
+app.get('/auth/session', (req, res) => {
+  const session = getViewer(req);
+  if (!session) return sendError(res, 401, 'LOGIN_REQUIRED', 'Sesi berakhir. Masuk kembali.');
+  return res.json({ role: session.role, account: session.account, expiresAt: session.expires });
+});
+
+app.delete('/auth/session', (req, res) => {
+  sessions.delete(req.headers['x-admin-token']);
+  return res.json({ success: true });
+});
+
 app.post('/admin/login', async (req, res) => {
   const rawPassword = req.body?.password ?? req.body?.adminPassword ?? '';
   const password = normalizePassword(rawPassword);
@@ -1805,16 +1955,8 @@ app.post('/admin/login', async (req, res) => {
     else if (hasAdminCredential && await validateCredentialPassword('admin', adminCredential, password)) role = 'admin';
     else return sendError(res, 401, 'INVALID_PASSWORD', 'Password salah');
 
-    const token = generateSessionToken();
-    const session = {
-      token,
-      role,
-      expires: Date.now() + SESSION_DURATION,
-      createdAt: Date.now()
-    };
-    adminSessions.set(token, session);
     console.log(`[AUTH] ${role === 'super' ? 'Super Admin' : 'Admin'} login successful`);
-    res.json({ success: true, token, role, expiresIn: SESSION_DURATION, expiresAt: session.expires });
+    return startSession(res, role);
   } catch (error) {
     return sendInternalError(res, req.path, error);
   }
@@ -1823,7 +1965,7 @@ app.post('/admin/login', async (req, res) => {
 app.post('/admin/logout', requireAdmin, (req, res) => {
   const sessionToken = req.headers['x-admin-token'];
   if (sessionToken) {
-    adminSessions.delete(sessionToken);
+    sessions.delete(sessionToken);
   }
   console.log('[AUTH] Admin logged out');
   res.json({ success: true, message: 'Logout berhasil' });
@@ -1835,7 +1977,7 @@ app.get('/admin/status', (req, res) => {
   let role = null;
   let expiresAt = null;
 
-  const validation = validateAdminSession(sessionToken, 'Admin via status check');
+  const validation = validateAdminSession(sessionToken);
   if (validation.ok) {
     isAdmin = true;
     role = validation.session.role;
@@ -1899,21 +2041,50 @@ app.post('/admin/bootstrap-super-admin', async (req, res) => {
   }
 });
 
+app.get('/admin/members', requireSuperAdmin, async (req, res) => {
+  try {
+    const members = await Member.findAll({
+      attributes: ['username', 'name', 'division'],
+      order: [['username', 'ASC']],
+      raw: true
+    });
+    return res.set('Cache-Control', 'private, no-store').json({ members });
+  } catch (error) {
+    return sendInternalError(res, req.path, error);
+  }
+});
+
 app.post('/admin/set-password', requireSuperAdmin, async (req, res) => {
   try {
     const role = normalizeInput(req.body?.role || 'admin').toLowerCase();
-    if (!['admin', 'super'].includes(role)) {
-      return sendError(res, 400, 'INVALID_ROLE', 'Role harus admin atau super');
+    if (!['admin', 'super', 'member'].includes(role)) {
+      return sendError(res, 400, 'INVALID_ROLE', 'Pilih Admin, Super Admin, atau akun divisi');
     }
 
     const password = normalizePassword(req.body?.password ?? '');
-    const passwordValidation = validatePasswordPolicy(password, role);
+    const passwordValidation = role === 'member'
+      ? validatePasswordPolicy(password, 'akun', MEMBER_PASSWORD_MIN_LENGTH)
+      : validatePasswordPolicy(password, role);
     if (!passwordValidation.ok) {
       return sendError(res, passwordValidation.status, passwordValidation.code, passwordValidation.message);
     }
 
+    if (role === 'member') {
+      const username = normalizeUsername(req.body?.username);
+      if (!USERNAME_PATTERN.test(username)) {
+        return sendError(res, 400, 'INVALID_USERNAME', 'Pilih akun divisi yang akan diubah');
+      }
+      return await withMemberAuth(username, async () => {
+        const [updated] = await Member.update({ password: hashPassword(password) }, { where: { username } });
+        if (updated === 0) return sendError(res, 404, 'ACCOUNT_NOT_FOUND', 'Akun divisi tidak ditemukan');
+
+        const clearedSessions = clearSessions((session) => session.account?.username === username);
+        return res.json({ success: true, message: 'Password akun divisi diperbarui', clearedSessions });
+      });
+    }
+
     await upsertAdminCredential(role, password);
-    const clearedSessions = clearAdminSessionsByRole(role);
+    const clearedSessions = clearSessions((session) => session.role === role);
     console.log(`[AUTH] ${role === 'super' ? 'Super Admin' : 'Admin'} password updated in database`);
     if (clearedSessions > 0) {
       console.log(`[AUTH] Cleared ${clearedSessions} active ${role} session(s) after password update`);
@@ -2000,13 +2171,12 @@ app.get('/status', (req, res) => {
     isLocked,
     lockRemaining,
     lockRemainingFormatted: formatWaitTime(Math.round(lockRemaining / 1000)),
-    activeRequest: state.activeRequest,
+    activeRequest: serializeRequest(state.activeRequest, getViewer(req)),
     queueLength: state.requestQueue.length,
     queueLimit,
     remainingSlots,
     stats: state.stats,
     randomQueueEnabled: state.randomQueueEnabled,
-    requestSchedule: getPublicRequestScheduleStatus(new Date(now)),
     lockInfo: {
       basedOnSongDuration: state.currentSong.duration,
       originalLock: state.originalLockDuration,
@@ -2016,7 +2186,7 @@ app.get('/status', (req, res) => {
   });
 });
 
-app.get('/get-request', requireBridgeClient, async (req, res) => {
+app.get('/get-request', requireBridgeClient, serializeQueueMutation(async (req, res) => {
   try {
     const now = Date.now();
     if (now < state.requestLockUntil) {
@@ -2036,9 +2206,10 @@ app.get('/get-request', requireBridgeClient, async (req, res) => {
       return res.status(204).send();
     }
     
-    const nextRequest = pickNextQueueRequest();
+    const nextQueue = [...state.requestQueue];
+    const nextRequest = pickNextQueueRequest(nextQueue);
     const parsedQuery = parseSongQuery(nextRequest.query);
-    state.activeRequest = {
+    const activeRequest = {
       ...nextRequest,
       parsedTitle: parsedQuery.title || nextRequest.query,
       parsedArtist: parsedQuery.artist || DEFAULT_UNKNOWN_ARTIST,
@@ -2047,12 +2218,23 @@ app.get('/get-request', requireBridgeClient, async (req, res) => {
     };
     
     const lockDuration = calculateLockDuration(state.currentSong.duration);
-    state.requestLockUntil = now + lockDuration;
-    state.requestStartTime = now;
-    state.originalLockDuration = lockDuration;
-    scheduleAutoUnlock(lockDuration);
-    state.stats.totalRequests++;
-    await saveRequests();
+    const playback = {
+      activeRequest,
+      requestLockUntil: now + lockDuration,
+      requestStartTime: now,
+      originalLockDuration: lockDuration
+    };
+    const totalRequests = state.stats.totalRequests + 1;
+    await saveRequests(nextQueue, {
+      appStatePayload: {
+        ...buildAppStatePayload(),
+        ...playback,
+        stats: { ...buildPersistedStats(), totalRequests }
+      }
+    });
+    Object.assign(state, playback);
+    state.stats.totalRequests = totalRequests;
+    scheduleAutoUnlock(getLockRemainingMs());
     console.log(`[QUEUE] Next request: "${nextRequest.query}"`);
     console.log(`[QUEUE] Parsed as: Title="${parsedQuery.title || nextRequest.query}", Artist="${parsedQuery.artist || DEFAULT_UNKNOWN_ARTIST}"`);
     console.log(`[LOCK] Duration: ${Math.round(lockDuration / 1000)}s`);
@@ -2072,35 +2254,17 @@ app.get('/get-request', requireBridgeClient, async (req, res) => {
   } catch (error) {
     return sendInternalError(res, req.path, error);
   }
-});
+}));
 
-app.post('/request-song', async (req, res) => {
+app.post('/request-song', requireRequester, async (req, res) => {
   try {
-    const adminRole = await getOptionalAdminRole(req);
-    const requestSchedule = getPublicRequestScheduleStatus();
-    if (!adminRole && !requestSchedule.isOpen) {
-      return sendError(
-        res,
-        403,
-        'REQUEST_SCHEDULE_CLOSED',
-        `Request lagu untuk user dibuka pukul ${requestSchedule.startTime} sampai ${requestSchedule.endTime}`,
-        { requestSchedule }
-      );
-    }
-
-    return handleSongRequestEnqueue(req, res, {
-      position: 'last',
-      isPriority: false,
-      addedByAdmin: Boolean(adminRole),
-      successMessage: 'Request berhasil ditambahkan',
-      logLabel: 'Request added'
-    });
+    return await handleSongRequestEnqueue(req, res, { isPriority: req.body?.isPriority === true });
   } catch (error) {
     return sendInternalError(res, req.path, error);
   }
 });
 
-app.post('/admin/move-request', requireAdmin, async (req, res) => {
+app.post('/admin/move-request', requireAdmin, serializeQueueMutation(async (req, res) => {
   try {
     if (state.randomQueueEnabled) {
       return sendError(
@@ -2130,15 +2294,16 @@ app.post('/admin/move-request', requireAdmin, async (req, res) => {
       return res.json({ success: true, message: 'Posisi tidak berubah' });
     }
     
-    const [requestToMove] = state.requestQueue.splice(currentIndex, 1);
-    state.requestQueue.splice(newPosition - 1, 0, requestToMove);
-    await saveRequests();
+    const nextQueue = [...state.requestQueue];
+    const [requestToMove] = nextQueue.splice(currentIndex, 1);
+    nextQueue.splice(newPosition - 1, 0, requestToMove);
+    await saveRequests(nextQueue);
     
     console.log(`[QUEUE] Admin moved request "${requestToMove.query}" from position ${currentIndex + 1} to ${newPosition}`);
     res.json({
       success: true,
       message: `Request berhasil dipindahkan ke posisi ${newPosition}`,
-      request: requestToMove,
+      request: serializeRequest(requestToMove, { role: req.adminRole }),
       oldPosition: currentIndex + 1,
       newPosition,
       queue: getQueueWithPosition().map(({ id, query, position }) => ({ id, query, position }))
@@ -2146,71 +2311,63 @@ app.post('/admin/move-request', requireAdmin, async (req, res) => {
   } catch (error) {
     return sendInternalError(res, req.path, error);
   }
-});
+}));
 
-app.post('/admin/request-priority/:id', requireAdmin, async (req, res) => {
+const promoteRequest = serializeQueueMutation(async (req, res) => {
   try {
     const { id } = req.params;
+    const session = req.requestSession || { role: req.adminRole };
     const currentIndex = state.requestQueue.findIndex(req => req.id === id);
     if (currentIndex === -1) {
       return sendError(res, 404, 'REQUEST_NOT_FOUND', 'Request tidak ditemukan');
     }
 
     const requestToPromote = state.requestQueue[currentIndex];
+    if (session.account && !isRequestOwner(requestToPromote, session)) {
+      return sendError(res, 403, 'REQUEST_OWNER_REQUIRED', 'Anda hanya bisa memprioritaskan lagu yang Anda ajukan.');
+    }
     if (requestToPromote.isPriority) {
       return res.json({
         success: true,
-        message: 'Request sudah berstatus priority',
-        request: requestToPromote
+        message: 'Lagu sudah berstatus prioritas',
+        request: serializeRequest(requestToPromote, session)
       });
     }
 
-    const priorityStatus = getPriorityStatus(req.adminRole, state.requestQueue);
-    if (!priorityStatus.allowed) {
-      return sendError(
-        res,
-        409,
-        'ADMIN_PRIORITY_LIMIT_REACHED',
-        `Admin hanya dapat memiliki maksimal ${priorityStatus.limit} lagu priority dalam antrean`,
-        {
-          limit: priorityStatus.limit,
-          priorityCount: priorityStatus.priorityCount
-        }
-      );
-    }
+    const priority = checkPriority(session);
+    if (priority.error) return sendQueueRequestFailure(res, priority);
 
-    requestToPromote.isPriority = true;
-    requestToPromote.addedByAdmin = true;
+    const promoted = { ...requestToPromote, isPriority: true };
+    const nextQueue = [...state.requestQueue];
+    nextQueue.splice(currentIndex, 1);
+    const targetIndex = nextQueue.findLastIndex((request) => request.isPriority) + 1;
+    nextQueue.splice(targetIndex, 0, promoted);
+    await saveRequests(nextQueue, { priorityCredit: priority.credit });
 
-    const firstRegularIndex = state.requestQueue.findIndex((request) => !request.isPriority && request.id !== id);
-    const targetIndex = firstRegularIndex === -1 ? state.requestQueue.length - 1 : firstRegularIndex;
-
-    state.requestQueue.splice(currentIndex, 1);
-    const normalizedTargetIndex = currentIndex < targetIndex ? targetIndex - 1 : targetIndex;
-    state.requestQueue.splice(normalizedTargetIndex, 0, requestToPromote);
-
-    await saveRequests();
-
-    console.log(`[QUEUE] Admin promoted request "${requestToPromote.query}" to priority`);
+    console.log(`[QUEUE] Promoted request "${promoted.query}" to priority`);
     res.json({
       success: true,
-      message: 'Request berhasil dijadikan priority',
-      request: requestToPromote,
-      queuePosition: state.requestQueue.findIndex(req => req.id === id) + 1
+      message: 'Lagu berhasil dijadikan prioritas',
+      request: serializeRequest(promoted, session),
+      queuePosition: targetIndex + 1
     });
   } catch (error) {
     return sendInternalError(res, req.path, error);
   }
 });
 
+app.post('/request-priority/:id', requireRequester, promoteRequest);
+app.post('/admin/request-priority/:id', requireAdmin, promoteRequest);
+
 app.get('/requests', (req, res) => {
   const { isLocked, lockRemaining } = getLockState();
   const queueMeta = getQueueMeta();
   const remainingSeconds = isLocked ? Math.ceil(lockRemaining / 1000) : 0;
+  const viewer = getViewer(req);
   const requestsWithWait = buildQueueWithEstimatedWait(remainingSeconds);
   res.json({
-    activeRequest: state.activeRequest,
-    queue: requestsWithWait,
+    activeRequest: serializeRequest(state.activeRequest, viewer),
+    queue: requestsWithWait.map((request) => serializeRequest(request, viewer)),
     total: state.requestQueue.length,
     randomQueueEnabled: state.randomQueueEnabled,
     randomQueue: getRandomQueueMeta(),
@@ -2231,34 +2388,6 @@ app.post('/admin/queue-random-mode', requireSuperAdmin, async (req, res) => {
       message: `Mode antrian acak ${state.randomQueueEnabled ? 'diaktifkan' : 'dimatikan'}`,
       randomQueueEnabled: state.randomQueueEnabled,
       randomQueue: getRandomQueueMeta()
-    });
-  } catch (error) {
-    return sendInternalError(res, req.path, error);
-  }
-});
-
-app.post('/admin/request-schedule', requireSuperAdmin, async (req, res) => {
-  try {
-    const scheduleInput = {
-      enabled: normalizeBoolean(req.body?.enabled),
-      startTime: normalizeInput(req.body?.startTime),
-      endTime: normalizeInput(req.body?.endTime)
-    };
-    const validation = validateRequestSchedule(scheduleInput);
-    if (!validation.ok) {
-      return sendError(res, 400, 'INVALID_REQUEST_SCHEDULE', validation.message);
-    }
-
-    state.requestSchedule = normalizeRequestSchedule(scheduleInput);
-    await saveAppState();
-
-    const requestSchedule = getPublicRequestScheduleStatus();
-    return res.json({
-      success: true,
-      message: state.requestSchedule.enabled
-        ? `Request user dibatasi pukul ${state.requestSchedule.startTime} sampai ${state.requestSchedule.endTime}`
-        : 'Pembatasan jam request user dimatikan',
-      requestSchedule
     });
   } catch (error) {
     return sendInternalError(res, req.path, error);
@@ -2358,7 +2487,7 @@ app.post('/skip-current', requireSuperAdmin, async (req, res) => {
     res.json({ 
       success: true, 
       message: 'Request skipped successfully', 
-      nextRequest: state.requestQueue.length > 0 ? state.requestQueue[0] : null, 
+      nextRequest: serializeRequest(state.requestQueue[0], { role: req.adminRole }),
       queueLength: state.requestQueue.length 
     });
   } catch (error) {
@@ -2377,24 +2506,27 @@ app.post('/force-next', requireSuperAdmin, async (req, res) => {
   }
 });
 
-app.delete('/remove-request/:id', requireSuperAdmin, async (req, res) => {
+app.delete('/remove-request/:id', requireRequester, serializeQueueMutation(async (req, res) => {
   try {
     const { id } = req.params;
+    const session = req.requestSession;
+    if (session.role !== 'super' && !session.account) {
+      return sendError(res, 403, 'SUPER_ADMIN_REQUIRED', 'Hanya Super Admin yang bisa menghapus lagu milik akun lain.', {
+        requiresSuperAdmin: true
+      });
+    }
+
     const index = state.requestQueue.findIndex(req => req.id === id);
     if (index === -1) return sendError(res, 404, 'REQUEST_NOT_FOUND', 'Request tidak ditemukan');
-    
-    const removed = state.requestQueue.splice(index, 1)[0];
-    
-    if (state.activeRequest && state.activeRequest.id === id) {
-      const removedAt = Date.now();
-      clearSongEndTimeout();
-      resetRequestLockState();
-      stopCurrentPlayback();
-      await finalizeAndArchiveActiveRequest('removed', { removedAt });
-      console.log(`[QUEUE] Active request removed: "${removed.query}"`);
+
+    const removed = state.requestQueue[index];
+    if (session.role !== 'super' && !isRequestOwner(removed, session)) {
+      return sendError(res, 403, 'REQUEST_OWNER_REQUIRED', 'Anda hanya bisa menghapus lagu yang Anda ajukan.');
     }
-    
-    await saveRequests();
+
+    const nextQueue = [...state.requestQueue];
+    nextQueue.splice(index, 1);
+    await saveRequests(nextQueue);
     console.log(`[QUEUE] Request removed: "${removed.query}"`);
     res.json({ 
       success: true, 
@@ -2407,12 +2539,11 @@ app.delete('/remove-request/:id', requireSuperAdmin, async (req, res) => {
   } catch (error) {
     return sendInternalError(res, req.path, error);
   }
-});
+}));
 
-app.delete('/clear-requests', requireSuperAdmin, async (req, res) => {
+app.delete('/clear-requests', requireSuperAdmin, serializeQueueMutation(async (req, res) => {
   try {
     const previousCount = state.requestQueue.length;
-    state.requestQueue = [];
     if (state.activeRequest) {
       await finalizeAndArchiveActiveRequest('cleared', { clearedAt: Date.now() });
     }
@@ -2421,7 +2552,7 @@ app.delete('/clear-requests', requireSuperAdmin, async (req, res) => {
     
     clearSongEndTimeout();
     
-    await saveRequests();
+    await saveRequests([], { appStatePayload: buildAppStatePayload() });
     console.log(`[QUEUE] Cleared ${previousCount} requests`);
     res.json({ 
       success: true, 
@@ -2433,7 +2564,7 @@ app.delete('/clear-requests', requireSuperAdmin, async (req, res) => {
   } catch (error) {
     return sendInternalError(res, req.path, error);
   }
-});
+}));
 
 app.get('/queue-info', (req, res) => {
   const now = Date.now();
@@ -2441,6 +2572,9 @@ app.get('/queue-info', (req, res) => {
   const queueMeta = getQueueMeta();
   const remainingSeconds = isLocked ? Math.ceil(lockRemaining / 1000) : 0;
   const queueWithEstimate = buildQueueWithEstimatedWait(remainingSeconds);
+  const viewer = getViewer(req);
+  const account = viewer?.account;
+  const { priorityCount, limit: priorityLimit } = getPriorityStatus(state.requestQueue);
   const totalQueuedDurationMs = queueWithEstimate.reduce((sum, item) => sum + (item.estimatedDurationMs || 0), 0);
   const totalQueueMinutes = Math.round(((remainingSeconds * 1000) + totalQueuedDurationMs) / 6000) / 10;
   
@@ -2449,12 +2583,15 @@ app.get('/queue-info', (req, res) => {
     lockUntil: state.requestLockUntil,
     remainingSeconds,
     remainingFormatted: formatWaitTime(remainingSeconds),
-    currentRequest: state.activeRequest,
+    currentRequest: serializeRequest(state.activeRequest, viewer),
     currentSong: state.currentSong,
-    queue: queueWithEstimate,
+    queue: queueWithEstimate.map((request) => serializeRequest(request, viewer)),
     queueLength: state.requestQueue.length,
     randomQueueEnabled: state.randomQueueEnabled,
-    requestSchedule: getPublicRequestScheduleStatus(new Date(now)),
+    priorityCount,
+    priorityLimit,
+    divisionQuota: account ? getDivisionQuota(account.division) : null,
+    priorityCredit: account ? getPriorityCredit(account.username) : null,
     randomQueue: getRandomQueueMeta(),
     totalQueueTime: totalQueueMinutes,
     ...queueMeta
@@ -2465,7 +2602,9 @@ app.get('/history', (req, res) => {
   const requestedLimit = parseNonNegativeInt(req.query.limit, 50) || 50;
   const limit = Math.min(requestedLimit, MAX_HISTORY_LIMIT);
   const offset = parseNonNegativeInt(req.query.offset, 0);
-  const paginatedHistory = state.history.slice(offset, offset + limit);
+  const viewer = getViewer(req);
+  const paginatedHistory = state.history.slice(offset, offset + limit)
+    .map((item) => ({ ...item, request: serializeRequest(item.request, viewer) }));
   res.json({ history: paginatedHistory, total: state.history.length, offset, limit, stats: state.stats });
 });
 
@@ -2478,7 +2617,7 @@ app.get('/stats', (req, res) => {
     serverTime: now,
     uptimeSeconds: uptime,
     currentSong: state.currentSong,
-    activeRequest: state.activeRequest,
+    activeRequest: serializeRequest(state.activeRequest, getViewer(req)),
     queueLength: state.requestQueue.length,
     queueLimit,
     remainingSlots,
@@ -2494,10 +2633,9 @@ app.get('/stats', (req, res) => {
 
 app.post('/admin/request-first', requireAdmin, async (req, res) => {
   try {
-    return handleSongRequestEnqueue(req, res, {
+    return await handleSongRequestEnqueue(req, res, {
       position: 'first',
       isPriority: true,
-      addedByAdmin: true,
       successMessage: 'Priority request berhasil ditambahkan di posisi pertama',
       logLabel: 'Priority request added (first position)',
       responseQueuePosition: 1
@@ -2519,7 +2657,7 @@ app.get('/version', (req, res) => {
     serverUptime: process.uptime(),
     queueSize: state.requestQueue.length,
     randomQueueEnabled: state.randomQueueEnabled,
-    activeUsers: adminSessions.size
+    activeUsers: sessions.size
   });
 });
 
@@ -2570,7 +2708,7 @@ setInterval(async () => {
   
   if (changed) {
     try {
-      await saveRequests();
+      await saveAppState();
     } catch (err) {
       console.error('Error in auto-unlock timer:', err);
     }
@@ -2582,15 +2720,15 @@ setInterval(() => {
   const now = Date.now();
   let expiredCount = 0;
 
-  for (const [token, session] of adminSessions.entries()) {
+  for (const [token, session] of sessions.entries()) {
     if (now > session.expires) {
-      adminSessions.delete(token);
+      sessions.delete(token);
       expiredCount++;
     }
   }
 
   if (expiredCount > 0) {
-    console.log(`[AUTH] Cleaned up ${expiredCount} expired admin session(s)`);
+    console.log(`[AUTH] Cleaned up ${expiredCount} expired session(s)`);
   }
 }, 60000);
 
@@ -2631,7 +2769,9 @@ async function shutdown() {
   clearSongEndTimeout();
   
   try {
-    await saveRequests();
+    await queueMutationTail;
+    await saveRequests(state.requestQueue);
+    await saveAppState();
     await saveHistory();
     console.log('[SHUTDOWN] Data saved. Goodbye!');
   } catch (err) {

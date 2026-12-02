@@ -31,25 +31,12 @@
                     description: 'Antrean diputar sesuai urutan.',
                     shortLabel: 'FIFO'
                 },
-                queueLimit: 100,
+                queueLimit: 200,
+                priorityCount: 0,
+                priorityLimit: 5,
+                divisionQuota: null,
+                priorityCredit: null,
                 geminiNormalizationEnabled: false,
-                requestSchedule: {
-                    enabled: false,
-                    startTime: '09:00',
-                    endTime: '22:00',
-                    timeZone: 'Asia/Jakarta',
-                    isOpen: true,
-                    crossesMidnight: false,
-                    nextOpenTime: null
-                },
-                requestScheduleForm: {
-                    enabled: false,
-                    startTime: '09:00',
-                    endTime: '22:00'
-                },
-                requestScheduleFormDirty: false,
-                isSavingRequestSchedule: false,
-                showRequestScheduleModal: false,
                 showAddRequestModal: false,
                 newRequest: {
                     title: '',
@@ -75,12 +62,23 @@
                 adminRole: null, // 'super' atau 'admin'
                 adminToken: null,
                 adminSessionExpires: null,
-                showAdminLogin: false,
+                account: null,
+                showAuthModal: false,
+                authMode: 'login',
+                authForm: { name: '', division: '', username: '', password: '' },
+                authError: '',
+                isSubmittingAuth: false,
+                resumeAddAfterLogin: false,
                 showPasswordManagementModal: false,
-                adminPassword: '',
                 passwordManagementRole: 'admin',
+                passwordManagementUsername: '',
+                passwordManagementAccounts: null,
                 passwordManagementValue: '',
                 passwordManagementConfirm: '',
+                passwordManagementError: '',
+                passwordAccountsError: '',
+                isLoadingManagedAccounts: false,
+                isSavingManagedPassword: false,
                 
                 // Toast
                 toast: {
@@ -117,7 +115,7 @@
                         this.adminToken = savedToken;
                         this.adminRole = savedRole;
                         this.adminSessionExpires = parsedExpires;
-                        await this.checkAdminSession();
+                        await this.checkSession();
                     } else if (savedToken || savedExpires || savedRole) {
                         this.clearAdminSession();
                     }
@@ -139,8 +137,8 @@
                     
                     // Cek admin session setiap menit
                     setInterval(() => {
-                        if (this.isAdmin && this.isPageVisible) {
-                            this.checkAdminSession();
+                        if (this.adminToken && this.isPageVisible) {
+                            this.checkSession();
                         }
                     }, 60000);
                     
@@ -165,16 +163,21 @@
                     this.adminToken = null;
                     this.adminRole = null;
                     this.adminSessionExpires = null;
-                    this.showRequestScheduleModal = false;
-                    this.showAdminLogin = false;
-                    this.showPasswordManagementModal = false;
+                    this.account = null;
+                    this.divisionQuota = null;
+                    this.priorityCredit = null;
+                    this.priorityRequest = false;
+                    this.queue = this.queue.map(({ requester, isOwnRequest, ...request }) => request);
+                    this.activeRequest = null;
+                    this.showAddRequestModal = false;
+                    this.resetPasswordManagementForm();
 
                     localStorage.removeItem('adminToken');
                     localStorage.removeItem('adminRole');
                     localStorage.removeItem('adminExpires');
 
                     if (showExpiredToast) {
-                        this.showToast('Sesi admin berakhir', 'warning');
+                        this.showToast('Sesi berakhir. Silakan masuk kembali.', 'warning');
                     }
                 },
 
@@ -198,7 +201,7 @@
 
                 shouldClearSessionOnError(result) {
                     const code = this.getApiErrorCode(result);
-                    return code === 'ADMIN_REQUIRED' || code === 'ADMIN_SESSION_EXPIRED';
+                    return code === 'LOGIN_REQUIRED' || code === 'ADMIN_REQUIRED' || code === 'ADMIN_SESSION_EXPIRED';
                 },
 
                 getRequestFailureMessage(apiResult, fallback = 'Terjadi masalah pada server') {
@@ -226,13 +229,6 @@
                     if (errorCode === 'ARTIST_QUEUE_LIMIT_REACHED') {
                         const limit = apiResult?.data?.error?.meta?.limit;
                         return limit ? `Maksimal ${limit} lagu dari artis yang sama` : 'Batas lagu artis tercapai';
-                    }
-                    if (errorCode === 'ADMIN_PRIORITY_LIMIT_REACHED') {
-                        const limit = apiResult?.data?.error?.meta?.limit || 3;
-                        return `Prioritas admin maksimal ${limit} lagu`;
-                    }
-                    if (errorCode === 'REQUEST_SCHEDULE_CLOSED') {
-                        return this.getRequestScheduleClosedMessage();
                     }
                     if (errorCode === 'SUPER_ADMIN_REQUIRED') {
                         return 'Khusus Super Admin';
@@ -278,6 +274,7 @@
                     this.isPollingData = true;
                     if (!this.hasLoadedData) this.isDataLoading = true;
                     try {
+                        const token = this.adminToken;
                         const headers = this.getAdminHeaders();
                         
                         const [statusResult, queueResult] = await Promise.all([
@@ -285,6 +282,8 @@
                             this.apiRequest('/queue-info', { headers })
                         ]);
                         
+                        if (token !== this.adminToken) return;
+
                         this.isConnected = statusResult.ok;
                         this.dataError = statusResult.ok && queueResult.ok
                             ? ''
@@ -299,26 +298,21 @@
                             this.lockInfo = statusData.lockInfo || this.lockInfo;
                             this.stats.totalSongs = statusData.stats?.totalSongsPlayed || 0;
                             this.stats.totalTime = statusData.stats?.totalPlayTime || 0;
-                            this.queueLimit = statusData.queueLimit || 100;
+                            this.queueLimit = statusData.queueLimit || 200;
                             this.randomQueueEnabled = Boolean(statusData.randomQueueEnabled);
                             this.randomQueue = statusData.randomQueue || this.randomQueue;
-                            if (statusData.requestSchedule) {
-                                this.requestSchedule = statusData.requestSchedule;
-                                if (!this.requestScheduleFormDirty) {
-                                    this.requestScheduleForm = {
-                                        enabled: Boolean(statusData.requestSchedule.enabled),
-                                        startTime: statusData.requestSchedule.startTime || '09:00',
-                                        endTime: statusData.requestSchedule.endTime || '22:00'
-                                    };
-                                }
-                            }
                         }
                         
                         if (queueResult.ok) {
                             const queueData = queueResult.data || {};
                             this.queue = Array.isArray(queueData.queue) ? queueData.queue : [];
                             this.stats.queueLength = queueData.queueLength || 0;
-                            this.queueLimit = queueData.queueLimit || 100;
+                            this.priorityCount = queueData.priorityCount ?? 0;
+                            this.priorityLimit = queueData.priorityLimit ?? 5;
+                            this.divisionQuota = queueData.divisionQuota || null;
+                            this.priorityCredit = queueData.priorityCredit || null;
+                            if (this.priorityUnavailable) this.priorityRequest = false;
+                            this.queueLimit = queueData.queueLimit || 200;
                             this.randomQueueEnabled = Boolean(queueData.randomQueueEnabled);
                             this.randomQueue = queueData.randomQueue || this.randomQueue;
                         }
@@ -334,14 +328,57 @@
                     }
                 },
 
-                openAdminLoginModal() {
-                    this.showAdminLogin = true;
-                    this.$nextTick(() => this.$refs.adminPasswordInput?.focus());
+                get isLoggedIn() {
+                    return this.isAdmin || Boolean(this.account);
                 },
 
-                closeAdminLoginModal() {
-                    this.showAdminLogin = false;
-                    this.adminPassword = '';
+                get divisionQueueFull() {
+                    const quota = this.divisionQuota;
+                    return quota && quota.queueCount >= quota.queueLimit;
+                },
+
+                get priorityUnavailable() {
+                    if (this.isAdmin && this.adminRole === 'super') return '';
+                    if (this.priorityCount >= this.priorityLimit) return 'Slot prioritas penuh';
+                    if (this.priorityCredit?.remaining === 0) return 'Kredit akun habis sampai pukul 00.00 WIB';
+                    return '';
+                },
+
+                canPromoteRequest(item) {
+                    return !item.isPriority && (this.isAdmin || item.isOwnRequest);
+                },
+
+                canRemoveRequest(item) {
+                    return (this.isAdmin && this.adminRole === 'super') || Boolean(this.account && item.isOwnRequest);
+                },
+
+                requesterLabel(item) {
+                    const requester = item.requester;
+                    if (!requester) return item.addedByAdmin ? 'Admin' : 'Data tidak tersedia';
+                    return requester.division ? `${requester.name} · ${requester.division}` : requester.name;
+                },
+
+                openAuthModal(mode = 'login', resumeAdd = false) {
+                    this.resumeAddAfterLogin = resumeAdd;
+                    this.showAuthModal = true;
+                    this.setAuthMode(mode);
+                },
+
+                setAuthMode(mode) {
+                    this.authMode = mode;
+                    this.authError = '';
+                    this.authForm.password = '';
+                    const focusRef = { login: 'authUsername', register: 'authName', admin: 'authPassword' };
+                    this.$nextTick(() => this.$refs[focusRef[mode]]?.focus());
+                },
+
+                closeAuthModal() {
+                    if (!this.showAuthModal || this.isSubmittingAuth) return;
+                    const trigger = this.resumeAddAfterLogin ? 'addRequestTrigger' : 'authTrigger';
+                    this.showAuthModal = false;
+                    this.resumeAddAfterLogin = false;
+                    this.authForm = { name: '', division: '', username: '', password: '' };
+                    this.$nextTick(() => this.$refs[trigger]?.focus());
                 },
 
                 openPasswordManagementModal() {
@@ -351,12 +388,58 @@
                 },
 
                 closePasswordManagementModal() {
+                    if (!this.showPasswordManagementModal || this.isSavingManagedPassword) return;
+                    this.resetPasswordManagementForm();
+                    this.$nextTick(() => this.$refs.passwordManagementTrigger?.focus());
+                },
+
+                resetPasswordManagementForm() {
                     this.showPasswordManagementModal = false;
+                    this.passwordManagementRole = 'admin';
+                    this.passwordManagementUsername = '';
+                    this.passwordManagementAccounts = null;
+                    this.passwordAccountsError = '';
+                    this.clearManagedPasswordFields();
+                },
+
+                clearManagedPasswordFields() {
                     this.passwordManagementValue = '';
                     this.passwordManagementConfirm = '';
+                    this.passwordManagementError = '';
+                },
+
+                changeManagedPasswordRole(role) {
+                    this.passwordManagementUsername = '';
+                    this.clearManagedPasswordFields();
+                    if (role === 'member') this.loadManagedAccounts();
+                },
+
+                async loadManagedAccounts() {
+                    if (this.isLoadingManagedAccounts) return;
+                    this.isLoadingManagedAccounts = true;
+                    this.passwordManagementAccounts = null;
+                    this.passwordAccountsError = '';
+                    const token = this.adminToken;
+                    try {
+                        const result = await this.apiRequest('/admin/members', { headers: this.getAdminHeaders() });
+                        if (token !== this.adminToken || !this.showPasswordManagementModal) return;
+                        if (result.ok) {
+                            this.passwordManagementAccounts = result.data.members;
+                        } else if (this.shouldClearSessionOnError(result.data)) {
+                            this.clearAdminSession(true);
+                        } else {
+                            this.passwordAccountsError = this.getRequestFailureMessage(result, 'Daftar akun gagal dimuat');
+                        }
+                    } finally {
+                        this.isLoadingManagedAccounts = false;
+                    }
                 },
 
                 openAddRequestModal() {
+                    if (!this.isLoggedIn) {
+                        this.openAuthModal('login', true);
+                        return;
+                    }
                     this.showTitleError = false;
                     this.showArtistError = false;
                     this.titleError = '';
@@ -501,10 +584,7 @@
                 
                 // Add new request
                 async addRequest() {
-                    if (this.isRegularUserScheduleClosed()) {
-                        this.showToast(this.getRequestScheduleClosedMessage(), 'warning');
-                        return;
-                    }
+                    if (!this.isLoggedIn || this.divisionQueueFull) return;
 
                     // Validasi input
                     if (!this.validateInput()) {
@@ -520,31 +600,19 @@
                     this.isLoading = true;
                     
                     try {
-                        const isPriorityRequest = this.isAdmin && this.priorityRequest;
-
-                        // Gabungkan judul dan artis menjadi satu query
-                        const combinedQuery = this.prepareQuery(this.newRequest.title, this.newRequest.artist);
-                        
-                        // Jika admin dan priority request, gunakan endpoint khusus
-                        let endpoint = '/request-song';
-                        let method = 'POST';
-                        let bodyData = {
-                            query: combinedQuery,
-                            title: this.newRequest.title.trim(),
-                            artist: this.newRequest.artist.trim()
-                        };
-                        let requestHeaders = this.getAdminHeaders(true);
-                        
-                        if (isPriorityRequest) {
-                            endpoint = '/admin/request-first';
-                        }
-                        
+                        const isPriorityRequest = this.priorityRequest;
+                        const endpoint = isPriorityRequest && this.isAdmin ? '/admin/request-first' : '/request-song';
                         const result = await this.apiRequest(endpoint, {
-                            method: method,
-                            headers: requestHeaders,
-                            body: JSON.stringify(bodyData)
+                            method: 'POST',
+                            headers: this.getAdminHeaders(true),
+                            body: JSON.stringify({
+                                query: this.prepareQuery(this.newRequest.title, this.newRequest.artist),
+                                title: this.newRequest.title.trim(),
+                                artist: this.newRequest.artist.trim(),
+                                isPriority: isPriorityRequest
+                            })
                         });
-                        
+
                         if (result.ok) {
                             // Reset form
                             this.newRequest = {
@@ -578,17 +646,12 @@
                     }
                 },
                 
-                // Remove request (Hanya Super Admin)
-                async removeRequest(id) {
-                    if (!this.isAdmin || this.adminRole !== 'super') {
-                        this.showToast('Khusus Super Admin', 'error');
-                        return;
-                    }
-                    
-                    if (!confirm('Hapus lagu ini?')) return;
+                async removeRequest(item) {
+                    if (!this.canRemoveRequest(item)) return;
+                    if (!confirm('Hapus lagu ini dari antrean?')) return;
                     
                     try {
-                        const result = await this.apiRequest(`/remove-request/${id}`, {
+                        const result = await this.apiRequest(`/remove-request/${item.id}`, {
                             method: 'DELETE',
                             headers: this.getAdminHeaders()
                         });
@@ -759,14 +822,11 @@
                     }
                 },
 
-                async promoteRequestToPriority(requestId) {
-                    if (!this.isAdmin) {
-                        this.showToast('Khusus admin', 'error');
-                        return;
-                    }
+                async promoteRequestToPriority(item) {
+                    if (!this.canPromoteRequest(item) || this.priorityUnavailable) return;
 
                     try {
-                        const result = await this.apiRequest(`/admin/request-priority/${requestId}`, {
+                        const result = await this.apiRequest(`/request-priority/${item.id}`, {
                             method: 'POST',
                             headers: this.getAdminHeaders()
                         });
@@ -812,78 +872,6 @@
                     }
                 },
 
-                isRegularUserScheduleClosed() {
-                    return !this.isAdmin && this.requestSchedule.enabled && !this.requestSchedule.isOpen;
-                },
-
-                getRequestScheduleClosedMessage() {
-                    const startTime = this.requestSchedule.startTime || '00:00';
-                    const endTime = this.requestSchedule.endTime || '00:00';
-                    const timeZone = this.requestSchedule.timeZone || 'Asia/Jakarta';
-                    return `Request dibuka ${startTime} sampai ${endTime} (${timeZone}).`;
-                },
-
-                openRequestScheduleModal() {
-                    if (!this.isAdmin || this.adminRole !== 'super') {
-                        this.showToast('Khusus Super Admin', 'error');
-                        return;
-                    }
-
-                    this.requestScheduleForm = {
-                        enabled: Boolean(this.requestSchedule.enabled),
-                        startTime: this.requestSchedule.startTime || '09:00',
-                        endTime: this.requestSchedule.endTime || '22:00'
-                    };
-                    this.requestScheduleFormDirty = false;
-                    this.showRequestScheduleModal = true;
-                    this.$nextTick(() => this.$refs.requestScheduleDialog?.focus());
-                },
-
-                closeRequestScheduleModal() {
-                    if (this.isSavingRequestSchedule) return;
-                    this.showRequestScheduleModal = false;
-                    this.requestScheduleFormDirty = false;
-                },
-
-                async saveRequestSchedule() {
-                    if (!this.isAdmin || this.adminRole !== 'super') {
-                        this.showToast('Khusus Super Admin', 'error');
-                        return;
-                    }
-
-                    const { enabled, startTime, endTime } = this.requestScheduleForm;
-                    if (!startTime || !endTime) {
-                        this.showToast('Isi jam mulai dan selesai', 'error');
-                        return;
-                    }
-                    if (startTime === endTime) {
-                        this.showToast('Jam mulai dan selesai harus berbeda', 'error');
-                        return;
-                    }
-
-                    this.isSavingRequestSchedule = true;
-                    try {
-                        const result = await this.apiRequest('/admin/request-schedule', {
-                            method: 'POST',
-                            headers: this.getAdminHeaders(true),
-                            body: JSON.stringify({ enabled, startTime, endTime })
-                        });
-
-                        if (result.ok) {
-                            this.requestSchedule = result.data?.requestSchedule || this.requestSchedule;
-                            this.requestScheduleFormDirty = false;
-                            this.showRequestScheduleModal = false;
-                            this.showToast('Jadwal disimpan', 'success');
-                        } else {
-                            this.handleApiFailure(result, 'Gagal menyimpan jadwal');
-                        }
-                    } catch (error) {
-                        this.showToast('Gagal menyimpan jadwal', 'error');
-                    } finally {
-                        this.isSavingRequestSchedule = false;
-                    }
-                },
-
                 async resetSystemStats() {
                     if (!this.isAdmin || this.adminRole !== 'super') {
                         this.showToast('Khusus Super Admin', 'error');
@@ -910,57 +898,59 @@
                 },
 
                 async updateManagedPassword() {
-                    if (!this.isAdmin || this.adminRole !== 'super') {
-                        this.showToast('Khusus Super Admin', 'error');
+                    if (!this.isAdmin || this.adminRole !== 'super' || this.isSavingManagedPassword) return;
+
+                    const role = this.passwordManagementRole;
+                    const username = this.passwordManagementUsername;
+                    const password = this.passwordManagementValue;
+                    const minLength = role === 'member' ? 8 : 4;
+                    this.passwordManagementError = '';
+                    if (role === 'member' && !username) {
+                        this.passwordManagementError = 'Pilih akun divisi';
                         return;
                     }
-
-                    const role = this.passwordManagementRole === 'super' ? 'super' : 'admin';
-                    const password = this.passwordManagementValue || '';
-                    const confirmPassword = this.passwordManagementConfirm || '';
-
                     if (!password.trim()) {
-                        this.showToast('Isi password baru', 'error');
+                        this.passwordManagementError = 'Isi password baru';
                         return;
                     }
-                    if (password.length < 4) {
-                        this.showToast('Password minimal 4 karakter', 'error');
+                    if (password.length < minLength) {
+                        this.passwordManagementError = `Password minimal ${minLength} karakter`;
                         return;
                     }
                     if (password.length > 100) {
-                        this.showToast('Password maksimal 100 karakter', 'error');
+                        this.passwordManagementError = 'Password maksimal 100 karakter';
                         return;
                     }
-                    if (password !== confirmPassword) {
-                        this.showToast('Konfirmasi password berbeda', 'error');
+                    if (password !== this.passwordManagementConfirm) {
+                        this.passwordManagementError = 'Konfirmasi password berbeda';
                         return;
                     }
 
-                    this.isLoading = true;
+                    this.isSavingManagedPassword = true;
                     try {
                         const result = await this.apiRequest('/admin/set-password', {
                             method: 'POST',
                             headers: this.getAdminHeaders(true),
-                            body: JSON.stringify({ role, password })
+                            body: JSON.stringify({ role, username, password })
                         });
 
                         if (result.ok) {
-                            this.passwordManagementValue = '';
-                            this.passwordManagementConfirm = '';
-                            this.showPasswordManagementModal = false;
                             if (role === this.adminRole) {
                                 this.clearAdminSession();
-                                this.showToast(`Password ${role} diperbarui. Silakan masuk kembali.`, 'info');
+                                this.$nextTick(() => this.$refs.authTrigger?.focus());
+                                this.showToast('Password Super Admin diperbarui. Silakan masuk kembali.', 'info');
                             } else {
-                                this.showToast(`Password ${role} diperbarui`, 'success');
+                                this.resetPasswordManagementForm();
+                                this.$nextTick(() => this.$refs.passwordManagementTrigger?.focus());
+                                this.showToast(role === 'member' ? `Password akun ${username} diperbarui` : 'Password Admin diperbarui', 'success');
                             }
+                        } else if (this.shouldClearSessionOnError(result.data)) {
+                            this.clearAdminSession(true);
                         } else {
-                            this.handleApiFailure(result, 'Gagal memperbarui password');
+                            this.passwordManagementError = this.getRequestFailureMessage(result, 'Gagal memperbarui password');
                         }
-                    } catch (error) {
-                        this.showToast('Server tidak terhubung', 'error');
                     } finally {
-                        this.isLoading = false;
+                        this.isSavingManagedPassword = false;
                     }
                 },
                 
@@ -988,101 +978,80 @@
                     }
                 },
                 
-                // Admin methods
-                async adminLogin() {
-                    if (!this.adminPassword.trim()) {
-                        this.showToast('Masukkan password', 'error');
-                        return;
-                    }
-                    
-                    this.isLoading = true;
-                    
+                applySession(data) {
+                    this.adminToken = data.token || this.adminToken;
+                    this.adminSessionExpires = data.expiresAt;
+                    this.adminRole = data.role;
+                    this.isAdmin = data.role === 'admin' || data.role === 'super';
+                    this.account = data.account || null;
+                    localStorage.setItem('adminToken', this.adminToken);
+                    localStorage.setItem('adminExpires', this.adminSessionExpires);
+                    localStorage.setItem('adminRole', this.adminRole);
+                },
+
+                async submitAuth() {
+                    if (this.isSubmittingAuth) return;
+                    this.isSubmittingAuth = true;
+                    this.authError = '';
+                    const { name, division, username, password } = this.authForm;
+                    const requests = {
+                        register: ['/auth/register', { name, division, username, password }],
+                        login: ['/auth/login', { username, password }],
+                        admin: ['/admin/login', { password }]
+                    };
+
                     try {
-                        const result = await this.apiRequest('/admin/login', {
+                        const [endpoint, payload] = requests[this.authMode];
+                        const result = await this.apiRequest(endpoint, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ password: this.adminPassword })
-                        });
-
-                        if (result.ok) {
-                            this.adminToken = result.data?.token;
-                            this.adminRole = result.data?.role; // Simpan role
-                            this.adminSessionExpires = result.data?.expiresAt;
-                            this.isAdmin = true;
-                            this.adminPassword = '';
-                            this.showAdminLogin = false;
-                            
-                            // Simpan token di localStorage
-                            localStorage.setItem('adminToken', this.adminToken);
-                            localStorage.setItem('adminRole', this.adminRole);
-                            localStorage.setItem('adminExpires', this.adminSessionExpires);
-                            
-                            this.showToast(`${this.adminRole === 'super' ? 'Super Admin' : 'Admin'} masuk`, 'success');
-                            
-                            // Load data dengan admin token
-                            await this.loadData();
-                        } else {
-                            this.handleApiFailure(result, 'Login gagal');
-                        }
-                    } catch (error) {
-                        this.showToast('Server tidak terhubung', 'error');
-                    } finally {
-                        this.isLoading = false;
-                    }
-                },
-                
-                async adminLogout() {
-                    if (!confirm('Keluar dari mode admin?')) return;
-                    
-                    try {
-                        if (this.adminToken) {
-                            await this.apiRequest('/admin/logout', {
-                                method: 'POST',
-                                headers: this.getAdminHeaders()
-                            });
-                        }
-                        
-                        this.clearAdminSession();
-                        
-                        this.showToast('Mode admin ditutup', 'info');
-                        
-                        // Load data tanpa admin token
-                        await this.loadData();
-                    } catch (error) {
-                        console.error('Logout error:', error);
-                    }
-                },
-                
-                async checkAdminSession() {
-                    if (!this.adminToken) return;
-                    
-                    try {
-                        const result = await this.apiRequest('/admin/status', {
-                            headers: this.getAdminHeaders()
+                            body: JSON.stringify(payload)
                         });
 
                         if (!result.ok) {
-                            if (this.shouldClearSessionOnError(result.data)) {
-                                this.clearAdminSession(true);
-                            }
+                            this.authError = this.getRequestFailureMessage(result, 'Gagal masuk');
                             return;
                         }
 
-                        if (!result.data?.isAdmin) {
-                            this.clearAdminSession(true);
+                        this.applySession(result.data);
+                        const resume = this.resumeAddAfterLogin;
+                        this.showAuthModal = false;
+                        this.resumeAddAfterLogin = false;
+                        this.authForm = { name: '', division: '', username: '', password: '' };
+                        this.showToast(this.authMode === 'register' ? 'Akun berhasil dibuat' : 'Berhasil masuk', 'success');
+                        if (resume) {
+                            this.openAddRequestModal();
                         } else {
-                            this.isAdmin = true;
-                            this.adminRole = result.data.role; // Update role
-                            this.adminSessionExpires = result.data.expiresAt;
-                            localStorage.setItem('adminToken', this.adminToken);
-                            localStorage.setItem('adminExpires', this.adminSessionExpires);
-                            localStorage.setItem('adminRole', this.adminRole);
+                            this.$nextTick(() => this.$refs.logoutTrigger?.focus());
                         }
-                    } catch (error) {
-                        console.error('Session check error:', error);
+                        await this.loadData();
+                    } finally {
+                        this.isSubmittingAuth = false;
                     }
                 },
-                
+
+                async logout() {
+                    await this.apiRequest('/auth/session', {
+                        method: 'DELETE',
+                        headers: this.getAdminHeaders()
+                    });
+                    this.clearAdminSession();
+                    this.$nextTick(() => this.$refs.authTrigger?.focus());
+                    await this.loadData();
+                },
+
+                async checkSession() {
+                    const token = this.adminToken;
+                    if (!token) return;
+                    const result = await this.apiRequest('/auth/session', { headers: this.getAdminHeaders() });
+                    if (token !== this.adminToken) return;
+                    if (result.ok) {
+                        this.applySession(result.data);
+                    } else if (this.shouldClearSessionOnError(result.data)) {
+                        this.clearAdminSession(true);
+                    }
+                },
+
                 async loadServerFeatures() {
                     try {
                         const result = await this.apiRequest('/version');
