@@ -131,3 +131,10 @@ test('a member can remove their own request and Super Admin can remove any reque
   state.adminRole = 'super';
   assert.equal(state.canRemoveRequest(other), true);
 });
+
+test('queue requester labels use the display name and division or an archival fallback', () => {
+  const { state } = loadApp();
+  assert.equal(state.requesterLabel({ requester: { name: 'Rina', division: 'QC' } }), 'Diminta oleh Rina · QC');
+  assert.equal(state.requesterLabel({ addedByAdmin: true }), 'Diminta oleh Admin');
+  assert.equal(state.requesterLabel({}), 'Pemohon tidak tercatat');
+});

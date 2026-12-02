@@ -1145,14 +1145,17 @@ function isRequestOwner(request, session) {
   return Boolean(session?.account && request.requester?.username === session.account.username);
 }
 
-function serializeRequest(request, viewer) {
+function serializeRequest(request, viewer, { showRequester = false } = {}) {
   if (!request) return null;
   const { requester, ...fields } = request;
   if (viewer?.role === 'super') {
     return { ...fields, requester: requester || null };
   }
   if (viewer?.account) {
-    return { ...fields, isOwnRequest: isRequestOwner(request, viewer) };
+    fields.isOwnRequest = isRequestOwner(request, viewer);
+  }
+  if (showRequester && viewer) {
+    fields.requester = requester ? { name: requester.name, division: requester.division } : null;
   }
   return fields;
 }
@@ -2367,7 +2370,7 @@ app.get('/requests', (req, res) => {
   const requestsWithWait = buildQueueWithEstimatedWait(remainingSeconds);
   res.json({
     activeRequest: serializeRequest(state.activeRequest, viewer),
-    queue: requestsWithWait.map((request) => serializeRequest(request, viewer)),
+    queue: requestsWithWait.map((request) => serializeRequest(request, viewer, { showRequester: true })),
     total: state.requestQueue.length,
     randomQueueEnabled: state.randomQueueEnabled,
     randomQueue: getRandomQueueMeta(),
@@ -2585,7 +2588,7 @@ app.get('/queue-info', (req, res) => {
     remainingFormatted: formatWaitTime(remainingSeconds),
     currentRequest: serializeRequest(state.activeRequest, viewer),
     currentSong: state.currentSong,
-    queue: queueWithEstimate.map((request) => serializeRequest(request, viewer)),
+    queue: queueWithEstimate.map((request) => serializeRequest(request, viewer, { showRequester: true })),
     queueLength: state.requestQueue.length,
     randomQueueEnabled: state.randomQueueEnabled,
     priorityCount,

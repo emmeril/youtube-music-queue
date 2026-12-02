@@ -358,8 +358,9 @@
 
                 requesterLabel(item) {
                     const requester = item.requester;
-                    if (!requester) return item.addedByAdmin ? 'Admin' : 'Data tidak tersedia';
-                    return requester.division ? `${requester.name} · ${requester.division}` : requester.name;
+                    const name = requester?.name || (item.addedByAdmin ? 'Admin' : '');
+                    if (!name) return 'Pemohon tidak tercatat';
+                    return requester?.division ? `Diminta oleh ${name} · ${requester.division}` : `Diminta oleh ${name}`;
                 },
 
                 openAuthModal(mode = 'login', resumeAdd = false) {

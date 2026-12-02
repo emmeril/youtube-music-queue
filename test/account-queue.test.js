@@ -124,7 +124,7 @@ test('accounts share division queue space and keep separate daily priority credi
   assert.equal((await api('/get-request', { token: a })).status, 403);
   assert.equal((await add(null, ...fixtures[0])).status, 401);
 
-  const b = (await register('budi', 'office')).data.token;
+  const b = (await register('budi', 'office', 'Budi')).data.token;
   const c = (await register('citra', 'QC')).data.token;
   const d = (await register('desi', 'operator')).data.token;
   const admin = (await superLogin()).data.token;
@@ -180,9 +180,18 @@ test('accounts share division queue space and keep separate daily priority credi
   assert.equal((await promote(b, id)).status, 200);
   assert.equal((await queue(b)).priorityCredit.remaining, 1);
   assert.equal((await queue(b)).queue.find((request) => request.id === id).isOwnRequest, true);
-  assert.equal((await queue()).queue.find((request) => request.id === id).requester, undefined);
-  assert.deepEqual((await queue(admin)).queue.find((request) => request.id === id).requester,
-    { username: 'budi', name: 'budi', division: 'office' });
+  const regularAdmin = (await api('/admin/login', { body: { password: adminPassword } })).data.token;
+  for (const endpoint of ['/queue-info', '/requests']) {
+    const findRequest = async (token) =>
+      (await api(endpoint, { token })).data.queue.find((request) => request.id === id);
+    const foreignRequest = await findRequest(a);
+    assert.equal(foreignRequest.isOwnRequest, false);
+    assert.deepEqual(foreignRequest.requester, { name: 'Budi', division: 'office' });
+    assert.deepEqual((await findRequest(regularAdmin)).requester, { name: 'Budi', division: 'office' });
+    assert.equal((await findRequest()).requester, undefined);
+    assert.deepEqual((await findRequest(admin)).requester,
+      { username: 'budi', name: 'Budi', division: 'office' });
+  }
 
   const playing = await api('/get-request', { bridge: true });
   assert.equal(playing.status, 200);
