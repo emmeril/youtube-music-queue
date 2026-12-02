@@ -286,7 +286,9 @@ test('Super Admin can reset a division account password and revoke only that acc
   assert.equal((await sessionStatus(rina)).status, 401);
   assert.equal((await sessionStatus(rinaOtherSession)).status, 401);
   assert.equal((await sessionStatus(budi)).status, 200);
+  assert.equal((await sessionStatus(admin)).status, 200);
   assert.equal((await sessionStatus(superAdmin)).status, 200);
+  assert.ok(await adminLogin(adminPassword));
   assert.equal((await login('rina')).status, 401);
 
   await stop();

@@ -347,6 +347,13 @@
                     </template>
                 </div>
             </div>
+            <div x-show="isAdmin && adminRole === 'super'" class="mt-3 flex md:justify-end">
+                <button x-ref="memberPasswordResetTrigger" @click="openPasswordManagementModal('member')" type="button"
+                        aria-haspopup="dialog" :aria-expanded="showPasswordManagementModal && passwordManagementRole === 'member'"
+                        class="rounded-lg bg-blue-700 px-4 text-sm font-semibold text-white transition-colors hover:bg-blue-600">
+                    <i class="fas fa-key mr-1" aria-hidden="true"></i>Reset Password Akun
+                </button>
+            </div>
         </header>
 
         <!-- Main Dashboard -->
@@ -783,7 +790,7 @@
                             type="button"
                             class="h-11 px-3 text-xs md:text-sm bg-yellow-700 hover:bg-yellow-800 text-white rounded-lg transition-colors flex items-center justify-center gap-2 focus:outline-none focus:ring-2 focus:ring-yellow-400">
                         <i class="fas fa-key" aria-hidden="true"></i>
-                        <span>Ubah Password</span>
+                        <span>Ubah Password Admin</span>
                     </button>
                     <button @click="resetSystemStats()"
                             type="button"
@@ -1077,16 +1084,17 @@
             <div x-ref="passwordManagementDialog" tabindex="-1"
                  @keydown.tab="trapModalFocus($event, $refs.passwordManagementDialog)"
                  class="w-full max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain rounded-2xl border border-gray-700 bg-gray-800 p-4 sm:p-6">
-                <h2 id="password-management-title" class="mb-4 text-xl font-bold md:text-2xl">Ubah Password</h2>
+                <h2 id="password-management-title" class="mb-4 text-xl font-bold md:text-2xl"
+                    x-text="passwordManagementRole === 'member' ? 'Reset Password Akun' : 'Ubah Password Admin'"></h2>
                 <form @submit.prevent="updateManagedPassword()" class="space-y-3" :aria-busy="isSavingManagedPassword">
-                    <div>
-                        <label for="password-role" class="mb-1 block text-sm font-medium text-gray-200">Jenis akun</label>
+                    <div x-show="passwordManagementRole !== 'member'">
+                        <label for="password-role" class="mb-1 block text-sm font-medium text-gray-200">Jenis admin</label>
                         <select id="password-role" x-ref="passwordRoleSelect" x-model="passwordManagementRole"
-                                @change="changeManagedPasswordRole($event.target.value)" :disabled="isSavingManagedPassword"
+                                @change="clearManagedPasswordFields()"
+                                :disabled="isSavingManagedPassword || passwordManagementRole === 'member'"
                                 class="account-field">
                             <option value="admin">Admin</option>
                             <option value="super">Super Admin</option>
-                            <option value="member">Akun Divisi</option>
                         </select>
                     </div>
                     <div x-show="passwordManagementRole === 'member'">
@@ -1112,14 +1120,14 @@
                         <label for="managed-password" class="mb-1 block text-sm font-medium text-gray-200">Password baru</label>
                         <input id="managed-password" x-model="passwordManagementValue" type="password" autocomplete="new-password"
                                :minlength="passwordManagementRole === 'member' ? 8 : 4" maxlength="100" required
-                               :disabled="isSavingManagedPassword" aria-describedby="managed-password-help" class="account-field">
+                               :disabled="passwordManagementBlocked" aria-describedby="managed-password-help" class="account-field">
                         <p id="managed-password-help" class="mt-1 text-xs text-gray-300"
                            x-text="'Minimal ' + (passwordManagementRole === 'member' ? 8 : 4) + ' karakter.'"></p>
                     </div>
                     <div>
                         <label for="managed-password-confirm" class="mb-1 block text-sm font-medium text-gray-200">Konfirmasi password baru</label>
                         <input id="managed-password-confirm" x-model="passwordManagementConfirm" type="password" autocomplete="new-password"
-                               maxlength="100" required :disabled="isSavingManagedPassword" class="account-field">
+                               maxlength="100" required :disabled="passwordManagementBlocked" class="account-field">
                     </div>
                     <p class="text-xs text-gray-300">Sesi akun yang dipilih akan berakhir setelah password disimpan.</p>
                     <p x-show="passwordManagementError" x-text="passwordManagementError"
@@ -1131,7 +1139,7 @@
                             Batal
                         </button>
                         <button type="submit"
-                                :disabled="isSavingManagedPassword || (passwordManagementRole === 'member' && !passwordManagementUsername)"
+                                :disabled="passwordManagementBlocked"
                                 class="rounded-lg bg-yellow-700 px-4 py-2 text-sm font-semibold text-white hover:bg-yellow-800 disabled:cursor-not-allowed disabled:opacity-60"
                                 x-text="isSavingManagedPassword ? 'Menyimpan…' : 'Simpan password'"></button>
                     </div>

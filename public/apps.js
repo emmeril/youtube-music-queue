@@ -389,16 +389,26 @@
                     this.$nextTick(() => this.$refs[trigger]?.focus());
                 },
 
-                openPasswordManagementModal() {
+                openPasswordManagementModal(role = 'admin') {
                     if (!this.isAdmin || this.adminRole !== 'super') return;
+                    this.passwordManagementRole = role;
                     this.showPasswordManagementModal = true;
-                    this.$nextTick(() => this.$refs.passwordRoleSelect?.focus());
+                    this.$nextTick(() => {
+                        const target = role === 'member' ? this.$refs.passwordManagementDialog : this.$refs.passwordRoleSelect;
+                        target?.focus();
+                    });
+                    if (role === 'member') return this.loadManagedAccounts();
                 },
 
                 closePasswordManagementModal() {
                     if (!this.showPasswordManagementModal || this.isSavingManagedPassword) return;
+                    this.finishPasswordManagement();
+                },
+
+                finishPasswordManagement() {
+                    const trigger = this.passwordManagementRole === 'member' ? 'memberPasswordResetTrigger' : 'passwordManagementTrigger';
                     this.resetPasswordManagementForm();
-                    this.$nextTick(() => this.$refs.passwordManagementTrigger?.focus());
+                    this.$nextTick(() => this.$refs[trigger]?.focus());
                 },
 
                 resetPasswordManagementForm() {
@@ -416,10 +426,8 @@
                     this.passwordManagementError = '';
                 },
 
-                changeManagedPasswordRole(role) {
-                    this.passwordManagementUsername = '';
-                    this.clearManagedPasswordFields();
-                    if (role === 'member') this.loadManagedAccounts();
+                get passwordManagementBlocked() {
+                    return this.isSavingManagedPassword || (this.passwordManagementRole === 'member' && !this.passwordManagementUsername);
                 },
 
                 async loadManagedAccounts() {
@@ -957,8 +965,7 @@
                                 this.$nextTick(() => this.$refs.authTrigger?.focus());
                                 this.showToast('Password Super Admin diperbarui. Silakan masuk kembali.', 'info');
                             } else {
-                                this.resetPasswordManagementForm();
-                                this.$nextTick(() => this.$refs.passwordManagementTrigger?.focus());
+                                this.finishPasswordManagement();
                                 this.showToast(role === 'member' ? `Password akun ${username} diperbarui` : 'Password Admin diperbarui', 'success');
                             }
                         } else if (this.shouldClearSessionOnError(result.data)) {

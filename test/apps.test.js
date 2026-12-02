@@ -138,3 +138,36 @@ test('queue requester labels use the display name and division or an archival fa
   assert.equal(state.requesterLabel({ addedByAdmin: true }), 'Diminta oleh Admin');
   assert.equal(state.requesterLabel({}), 'Pemohon tidak tercatat');
 });
+
+test('the dedicated password reset opens in member mode and requires one username', async () => {
+  const { state } = loadApp();
+  state.isAdmin = true;
+  state.adminRole = 'super';
+  state.$nextTick = (callback) => callback();
+  state.$refs = {};
+  const members = [{ username: 'rina.qc', name: 'Rina', division: 'QC' }];
+  const requests = [];
+  state.apiRequest = async (url, options) => {
+    requests.push({ url, options });
+    return { ok: true, data: { members } };
+  };
+
+  await state.openPasswordManagementModal('member');
+  assert.equal(state.passwordManagementRole, 'member');
+  assert.equal(state.passwordManagementAccounts, members);
+  assert.equal(requests[0].url, '/admin/members');
+  state.passwordManagementValue = 'Password baru 123';
+  state.passwordManagementConfirm = state.passwordManagementValue;
+  await state.updateManagedPassword();
+  assert.equal(state.passwordManagementError, 'Pilih akun divisi');
+  assert.equal(requests.length, 1);
+
+  state.passwordManagementUsername = 'rina.qc';
+  await state.updateManagedPassword();
+  assert.equal(requests[1].url, '/admin/set-password');
+  assert.deepEqual(JSON.parse(requests[1].options.body), {
+    role: 'member', username: 'rina.qc', password: 'Password baru 123'
+  });
+  assert.equal(state.isAdmin, true);
+  assert.equal(state.showPasswordManagementModal, false);
+});
