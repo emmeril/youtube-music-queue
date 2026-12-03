@@ -59,7 +59,7 @@
                 
                 // Admin State
                 isAdmin: false,
-                adminRole: null, // 'super' atau 'admin'
+                adminRole: null,
                 adminToken: null,
                 adminSessionExpires: null,
                 account: null,
@@ -70,7 +70,7 @@
                 isSubmittingAuth: false,
                 resumeAddAfterLogin: false,
                 showPasswordManagementModal: false,
-                passwordManagementRole: 'admin',
+                passwordManagementRole: 'super',
                 passwordManagementUsername: '',
                 passwordManagementAccounts: null,
                 passwordManagementValue: '',
@@ -376,7 +376,7 @@
                     this.authMode = mode;
                     this.authError = '';
                     this.authForm.password = '';
-                    const focusRef = { login: 'authUsername', register: 'authName', admin: 'authPassword' };
+                    const focusRef = { login: 'authUsername', register: 'authName', super: 'authPassword' };
                     this.$nextTick(() => this.$refs[focusRef[mode]]?.focus());
                 },
 
@@ -389,12 +389,12 @@
                     this.$nextTick(() => this.$refs[trigger]?.focus());
                 },
 
-                openPasswordManagementModal(role = 'admin') {
+                openPasswordManagementModal(role = 'super') {
                     if (!this.isAdmin || this.adminRole !== 'super') return;
                     this.passwordManagementRole = role;
                     this.showPasswordManagementModal = true;
                     this.$nextTick(() => {
-                        const target = role === 'member' ? this.$refs.passwordManagementDialog : this.$refs.passwordRoleSelect;
+                        const target = role === 'member' ? this.$refs.passwordManagementDialog : this.$refs.managedPasswordInput;
                         target?.focus();
                     });
                     if (role === 'member') return this.loadManagedAccounts();
@@ -413,7 +413,7 @@
 
                 resetPasswordManagementForm() {
                     this.showPasswordManagementModal = false;
-                    this.passwordManagementRole = 'admin';
+                    this.passwordManagementRole = 'super';
                     this.passwordManagementUsername = '';
                     this.passwordManagementAccounts = null;
                     this.passwordAccountsError = '';
@@ -774,7 +774,7 @@
                     }
                 },
 
-                // Move request up (Admin & Super Admin)
+                // Move request up (Super Admin)
                 async moveRequestUp(requestId, currentIndex) {
                     if (!this.isAdmin) {
                         this.showToast('Khusus admin', 'error');
@@ -810,7 +810,7 @@
                     }
                 },
                 
-                // Move request down (Admin & Super Admin)
+                // Move request down (Super Admin)
                 async moveRequestDown(requestId, currentIndex) {
                     if (!this.isAdmin) {
                         this.showToast('Khusus admin', 'error');
@@ -960,13 +960,13 @@
                         });
 
                         if (result.ok) {
-                            if (role === this.adminRole) {
+                            if (role === 'super') {
                                 this.clearAdminSession();
                                 this.$nextTick(() => this.$refs.authTrigger?.focus());
                                 this.showToast('Password Super Admin diperbarui. Silakan masuk kembali.', 'info');
                             } else {
                                 this.finishPasswordManagement();
-                                this.showToast(role === 'member' ? `Password akun ${username} diperbarui` : 'Password Admin diperbarui', 'success');
+                                this.showToast(`Password akun ${username} diperbarui`, 'success');
                             }
                         } else if (this.shouldClearSessionOnError(result.data)) {
                             this.clearAdminSession(true);
@@ -1006,7 +1006,7 @@
                     this.adminToken = data.token || this.adminToken;
                     this.adminSessionExpires = data.expiresAt;
                     this.adminRole = data.role;
-                    this.isAdmin = data.role === 'admin' || data.role === 'super';
+                    this.isAdmin = data.role === 'super';
                     this.account = data.account || null;
                     localStorage.setItem('adminToken', this.adminToken);
                     localStorage.setItem('adminExpires', this.adminSessionExpires);
@@ -1021,7 +1021,7 @@
                     const requests = {
                         register: ['/auth/register', { name, division, username, password }],
                         login: ['/auth/login', { username, password }],
-                        admin: ['/admin/login', { password }]
+                        super: ['/admin/login', { password }]
                     };
 
                     try {

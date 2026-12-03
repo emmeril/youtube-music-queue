@@ -56,9 +56,6 @@
         .super-admin-badge {
             background: linear-gradient(135deg, #b91c1c 0%, #991b1b 100%);
         }
-        .admin-badge {
-            background: linear-gradient(135deg, #1d4ed8 0%, #1e40af 100%);
-        }
         .priority-badge {
             background: linear-gradient(135deg, #a16207 0%, #854d0e 100%);
         }
@@ -330,9 +327,9 @@
                     <template x-if="isLoggedIn">
                         <div class="flex min-w-0 items-center gap-2">
                             <div class="min-w-0 rounded-lg px-2 py-2 text-xs text-white md:px-3 md:text-sm"
-                                 :class="adminRole === 'super' ? 'super-admin-badge' : (isAdmin ? 'admin-badge' : 'bg-gray-800')">
+                                 :class="isAdmin ? 'super-admin-badge' : 'bg-gray-800'">
                                 <span class="block truncate font-semibold"
-                                      x-text="account?.name || (adminRole === 'super' ? 'Super Admin' : 'Admin')"></span>
+                                      x-text="account?.name || 'Super Admin'"></span>
                                 <span class="block text-xs text-gray-300" x-show="account" x-text="account?.division"></span>
                             </div>
                             <button x-ref="logoutTrigger"
@@ -639,7 +636,7 @@
                             
                             <!-- Actions -->
                             <div class="flex items-center gap-2 flex-shrink-0 ml-4">
-                                <!-- Tombol Pindah Posisi (Admin & Super Admin) -->
+                                <!-- Tombol Pindah Posisi (Super Admin) -->
                                 <template x-if="isAdmin && !randomQueueEnabled">
                                     <div class="flex flex-col gap-1">
                                         <button @click="moveRequestUp(item.id, index)"
@@ -733,7 +730,7 @@
                             </div>
                             
                             <div class="mobile-action-buttons">
-                                <!-- Tombol Pindah Posisi (Admin & Super Admin) -->
+                                <!-- Tombol Pindah Posisi (Super Admin) -->
                                 <template x-if="isAdmin && !randomQueueEnabled">
                                     <div class="flex gap-1">
                                         <button @click="moveRequestUp(item.id, index)"
@@ -790,7 +787,7 @@
                             type="button"
                             class="h-11 px-3 text-xs md:text-sm bg-yellow-700 hover:bg-yellow-800 text-white rounded-lg transition-colors flex items-center justify-center gap-2 focus:outline-none focus:ring-2 focus:ring-yellow-400">
                         <i class="fas fa-key" aria-hidden="true"></i>
-                        <span>Ubah Password Admin</span>
+                        <span>Ubah Password Super Admin</span>
                     </button>
                     <button @click="resetSystemStats()"
                             type="button"
@@ -836,14 +833,14 @@
                     <div class="hidden md:block text-gray-600">|</div>
                     <div>Batas: <span class="font-medium" x-text="queueLimit"></span> lagu</div>
                     <div class="hidden md:block text-gray-600">|</div>
-                    <div><span x-text="isAdmin ? (adminRole === 'super' ? 'Super Admin' : 'Admin') : 'User'"
-                              :class="isAdmin ? (adminRole === 'super' ? 'text-red-400' : 'text-blue-400') : ''"></span></div>
+                    <div><span x-text="isAdmin ? 'Super Admin' : (account ? 'Akun divisi' : 'Pengunjung')"
+                              :class="isAdmin ? 'text-red-400' : ''"></span></div>
                 </div>
                 
                 <div class="flex flex-wrap items-center gap-1 md:gap-2 justify-center">
                     <div class="text-xs text-gray-400">Refresh: <span class="text-green-400">Aktif</span></div>
                     <div class="text-xs text-gray-600 hidden md:block">|</div>
-                    <div class="text-xs text-gray-400">Prioritas: <span x-text="isAdmin ? 'Aktif' : 'Khusus admin'" :class="isAdmin ? 'text-yellow-400' : ''"></span></div>
+                    <div class="text-xs text-gray-400">Prioritas: <span x-text="isLoggedIn ? 'Aktif' : 'Masuk untuk memakai prioritas'" :class="isLoggedIn ? 'text-yellow-400' : ''"></span></div>
                 </div>
             </div>
         </footer>
@@ -996,7 +993,7 @@
                  class="w-full max-w-md max-h-[calc(100dvh-1.5rem)] overflow-y-auto overscroll-contain rounded-2xl border border-gray-700 bg-gray-800 p-4 sm:max-h-[90dvh] sm:p-6">
                 <div class="flex items-center justify-between gap-4">
                     <h2 id="auth-title" class="text-xl font-bold text-white"
-                        x-text="authMode === 'register' ? 'Daftar Akun' : (authMode === 'admin' ? 'Masuk Admin' : 'Masuk Akun')"></h2>
+                        x-text="authMode === 'register' ? 'Daftar Akun' : (authMode === 'super' ? 'Masuk Super Admin' : 'Masuk Akun')"></h2>
                     <button type="button"
                             @click="closeAuthModal()"
                             :disabled="isSubmittingAuth"
@@ -1028,11 +1025,11 @@
                         </div>
                     </div>
 
-                    <div x-show="authMode !== 'admin'">
+                    <div x-show="authMode !== 'super'">
                         <label for="account-username" class="mb-1 block text-sm font-medium text-gray-200">Username</label>
                         <input id="account-username" x-ref="authUsername" x-model="authForm.username"
                                autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32"
-                               :required="authMode !== 'admin'" :disabled="authMode === 'admin' || isSubmittingAuth"
+                               :required="authMode !== 'super'" :disabled="authMode === 'super' || isSubmittingAuth"
                                class="account-field">
                         <p x-show="authMode === 'register'" class="mt-1 text-xs text-gray-300">3–32 karakter. Gunakan huruf, angka, titik, garis bawah, atau tanda hubung.</p>
                     </div>
@@ -1041,7 +1038,7 @@
                         <label for="account-password" class="mb-1 block text-sm font-medium text-gray-200">Password</label>
                         <input id="account-password" x-ref="authPassword" x-model="authForm.password" type="password"
                                :autocomplete="authMode === 'register' ? 'new-password' : 'current-password'" required
-                               :minlength="authMode === 'register' ? 8 : null" :maxlength="authMode === 'admin' ? null : 100"
+                               :minlength="authMode === 'register' ? 8 : null" :maxlength="authMode === 'super' ? null : 100"
                                :disabled="isSubmittingAuth" class="account-field">
                         <p x-show="authMode === 'register'" class="mt-1 text-xs text-gray-300">Minimal 8 karakter.</p>
                     </div>
@@ -1060,8 +1057,8 @@
                             :disabled="isSubmittingAuth" class="rounded-lg px-2 text-sm text-gray-200 hover:bg-gray-700 disabled:opacity-60">Masuk Akun</button>
                     <button type="button" x-show="authMode !== 'register'" @click="setAuthMode('register')"
                             :disabled="isSubmittingAuth" class="rounded-lg px-2 text-sm text-gray-200 hover:bg-gray-700 disabled:opacity-60">Daftar Akun</button>
-                    <button type="button" x-show="authMode !== 'admin'" @click="setAuthMode('admin')"
-                            :disabled="isSubmittingAuth" class="rounded-lg px-2 text-sm text-gray-200 hover:bg-gray-700 disabled:opacity-60">Masuk Admin</button>
+                    <button type="button" x-show="authMode !== 'super'" @click="setAuthMode('super')"
+                            :disabled="isSubmittingAuth" class="rounded-lg px-2 text-sm text-gray-200 hover:bg-gray-700 disabled:opacity-60">Masuk Super Admin</button>
                 </div>
             </div>
         </div>
@@ -1085,18 +1082,8 @@
                  @keydown.tab="trapModalFocus($event, $refs.passwordManagementDialog)"
                  class="w-full max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain rounded-2xl border border-gray-700 bg-gray-800 p-4 sm:p-6">
                 <h2 id="password-management-title" class="mb-4 text-xl font-bold md:text-2xl"
-                    x-text="passwordManagementRole === 'member' ? 'Reset Password Akun' : 'Ubah Password Admin'"></h2>
+                    x-text="passwordManagementRole === 'member' ? 'Reset Password Akun' : 'Ubah Password Super Admin'"></h2>
                 <form @submit.prevent="updateManagedPassword()" class="space-y-3" :aria-busy="isSavingManagedPassword">
-                    <div x-show="passwordManagementRole !== 'member'">
-                        <label for="password-role" class="mb-1 block text-sm font-medium text-gray-200">Jenis admin</label>
-                        <select id="password-role" x-ref="passwordRoleSelect" x-model="passwordManagementRole"
-                                @change="clearManagedPasswordFields()"
-                                :disabled="isSavingManagedPassword || passwordManagementRole === 'member'"
-                                class="account-field">
-                            <option value="admin">Admin</option>
-                            <option value="super">Super Admin</option>
-                        </select>
-                    </div>
                     <div x-show="passwordManagementRole === 'member'">
                         <label for="managed-account" class="mb-1 block text-sm font-medium text-gray-200">Akun divisi</label>
                         <select id="managed-account" x-model="passwordManagementUsername"
@@ -1118,7 +1105,7 @@
                     </div>
                     <div>
                         <label for="managed-password" class="mb-1 block text-sm font-medium text-gray-200">Password baru</label>
-                        <input id="managed-password" x-model="passwordManagementValue" type="password" autocomplete="new-password"
+                        <input id="managed-password" x-ref="managedPasswordInput" x-model="passwordManagementValue" type="password" autocomplete="new-password"
                                :minlength="passwordManagementRole === 'member' ? 8 : 4" maxlength="100" required
                                :disabled="passwordManagementBlocked" aria-describedby="managed-password-help" class="account-field">
                         <p id="managed-password-help" class="mt-1 text-xs text-gray-300"

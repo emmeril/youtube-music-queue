@@ -49,7 +49,6 @@ const DIVISIONS = ['office', 'operator', LEADER_DIVISION, 'QC', 'finishing'];
 const MEMBER_PASSWORD_MIN_LENGTH = 8;
 const USERNAME_PATTERN = /^[a-z0-9_.-]{3,32}$/;
 const MAX_REQUESTS_PER_ARTIST = 3;
-const ADMIN_DB_PASSWORD = process.env.ADMIN_PASSWORD || null;
 const SUPER_ADMIN_DB_PASSWORD = process.env.SUPER_ADMIN_PASSWORD || null;
 const BRIDGE_TOKEN = process.env.BRIDGE_TOKEN || null;
 const BOOTSTRAP_TOKEN = process.env.BOOTSTRAP_TOKEN || null;
@@ -196,9 +195,10 @@ function validateSession(sessionToken) {
   return { ok: true, session };
 }
 
-function validateAdminSession(sessionToken) {
+function validateSuperAdminSession(sessionToken) {
   const validation = validateSession(sessionToken);
-  return validation.session?.role === 'member' ? { ok: false, reason: 'unauthorized' } : validation;
+  if (!validation.ok || validation.session.role === 'super') return validation;
+  return { ok: false, reason: 'unauthorized' };
 }
 
 function startSession(res, role, account = null) {
@@ -214,7 +214,7 @@ function getViewer(req) {
 
 async function requireRequester(req, res, next) {
   const password = req.headers['x-admin-password'];
-  const validation = password ? await validateAdminPassword(password) : validateSession(req.headers['x-admin-token']);
+  const validation = password ? await validateSuperAdminPassword(password) : validateSession(req.headers['x-admin-token']);
   if (!validation.ok) {
     return sendError(res, 401, 'LOGIN_REQUIRED', 'Masuk untuk melanjutkan');
   }
@@ -222,34 +222,21 @@ async function requireRequester(req, res, next) {
   next();
 }
 
-async function validateAdminPassword(password, requiredRole = null) {
+async function validateSuperAdminPassword(password) {
   const normalizedPassword = normalizePassword(password);
   if (isBlankPassword(normalizedPassword)) {
     return { ok: false, reason: 'unauthorized' };
   }
 
-  const superCredential = await getAdminCredential('super');
-  const adminCredential = await getAdminCredential('admin');
-
-  let role = null;
-  if (await validateCredentialPassword('super', superCredential, normalizedPassword)) {
-    role = 'super';
-  } else if (await validateCredentialPassword('admin', adminCredential, normalizedPassword)) {
-    role = 'admin';
-  }
-
-  if (!role) {
+  const credential = await getSuperAdminCredential();
+  if (!await verifySuperAdminCredential(credential, normalizedPassword)) {
     return { ok: false, reason: 'unauthorized' };
-  }
-
-  if (requiredRole === 'super' && role !== 'super') {
-    return { ok: false, reason: 'forbidden', role };
   }
 
   return {
     ok: true,
     session: {
-      role,
+      role: 'super',
       authMethod: 'password'
     }
   };
@@ -260,7 +247,7 @@ function sendAdminDenied(res) {
     res,
     403,
     'ADMIN_REQUIRED',
-    'Akses ditolak. Hanya admin yang bisa melakukan aksi ini.',
+    'Akses ditolak. Hanya Super Admin yang bisa melakukan aksi ini.',
     { requiresAdmin: true }
   );
 }
@@ -275,22 +262,6 @@ function sendAdminExpired(res) {
   );
 }
 
-async function requireAdmin(req, res, next) {
-  const passwordHeader = req.headers['x-admin-password'];
-  const tokenHeader = req.headers['x-admin-token'];
-  const validation = passwordHeader
-    ? await validateAdminPassword(passwordHeader)
-    : validateAdminSession(tokenHeader);
-
-  if (!validation.ok) {
-    return validation.reason === 'expired' ? sendAdminExpired(res) : sendAdminDenied(res);
-  }
-
-  req.adminRole = validation.session.role;
-  req.adminAuthMethod = validation.session.authMethod || 'session';
-  next();
-}
-
 async function requireBridgeClient(req, res, next) {
   const bridgeTokenHeader = normalizePassword(req.headers['x-bridge-token']);
   if (!isBlankPassword(BRIDGE_TOKEN) && !isBlankPassword(bridgeTokenHeader) && timingSafeStringEqual(bridgeTokenHeader, BRIDGE_TOKEN)) {
@@ -301,8 +272,8 @@ async function requireBridgeClient(req, res, next) {
   const passwordHeader = req.headers['x-admin-password'];
   const tokenHeader = req.headers['x-admin-token'];
   const validation = passwordHeader
-    ? await validateAdminPassword(passwordHeader)
-    : validateAdminSession(tokenHeader);
+    ? await validateSuperAdminPassword(passwordHeader)
+    : validateSuperAdminSession(tokenHeader);
 
   if (!validation.ok) {
     return validation.reason === 'expired'
@@ -311,7 +282,7 @@ async function requireBridgeClient(req, res, next) {
           res,
           403,
           'BRIDGE_AUTH_REQUIRED',
-          'Akses ditolak. Endpoint bridge memerlukan token atau kredensial admin.',
+          'Akses ditolak. Bridge memerlukan token bridge atau kredensial Super Admin.',
           { requiresBridgeAuth: true }
         );
   }
@@ -337,37 +308,13 @@ async function requireSuperAdmin(req, res, next) {
   const passwordHeader = req.headers['x-admin-password'];
   const tokenHeader = req.headers['x-admin-token'];
   const validation = passwordHeader
-    ? await validateAdminPassword(passwordHeader, 'super')
-    : validateAdminSession(tokenHeader);
+    ? await validateSuperAdminPassword(passwordHeader)
+    : validateSuperAdminSession(tokenHeader);
 
   if (!validation.ok) {
-    if (validation.reason === 'expired') {
-      return sendAdminExpired(res);
-    }
-
-    if (validation.reason === 'forbidden') {
-      return sendError(
-        res,
-        403,
-        'SUPER_ADMIN_REQUIRED',
-        'Akses ditolak. Hanya Super Admin yang bisa melakukan aksi ini.',
-        { requiresSuperAdmin: true }
-      );
-    }
-
-    return sendAdminDenied(res);
+    return validation.reason === 'expired' ? sendAdminExpired(res) : sendAdminDenied(res);
   }
 
-  if (validation.session.role !== 'super') {
-    return sendError(
-      res,
-      403,
-      'SUPER_ADMIN_REQUIRED',
-      'Akses ditolak. Hanya Super Admin yang bisa melakukan aksi ini.',
-      { requiresSuperAdmin: true }
-    );
-  }
-  
   req.adminRole = validation.session.role;
   req.adminAuthMethod = validation.session.authMethod || 'session';
   next();
@@ -941,46 +888,35 @@ function verifyPassword(password, storedPassword) {
   return crypto.timingSafeEqual(candidateHash, storedHashBuffer);
 }
 
-async function getAdminCredential(role = 'admin') {
-  return AdminCredential.findByPk(role);
+async function getSuperAdminCredential() {
+  const credential = await AdminCredential.findByPk('super');
+  return credential && !isBlankPassword(credential.password) ? credential : null;
 }
 
-async function hasAdminCredential(role = 'admin') {
-  const credential = await getAdminCredential(role);
-  return Boolean(credential && !isBlankPassword(credential.password));
-}
-
-async function upsertAdminCredential(role, password) {
+async function upsertSuperAdminCredential(password) {
   const normalizedPassword = normalizePassword(password);
   return AdminCredential.upsert({
-    role,
+    role: 'super',
     password: hashPassword(normalizedPassword),
     updatedAtMs: Date.now()
   });
 }
 
-async function validateCredentialPassword(role, credential, password) {
+async function verifySuperAdminCredential(credential, password) {
   if (!credential || !verifyPassword(password, credential.password)) return false;
 
   if (!isHashedPassword(credential.password)) {
-    await upsertAdminCredential(role, password);
-    console.log(`[AUTH] Upgraded ${role} password storage to scrypt hash`);
+    await upsertSuperAdminCredential(password);
+    console.log('[AUTH] Upgraded Super Admin password storage to scrypt hash');
   }
 
   return true;
 }
 
-async function seedEnvAdminCredentials() {
-  const credentialsToSeed = [
-    { role: 'admin', password: ADMIN_DB_PASSWORD },
-    { role: 'super', password: SUPER_ADMIN_DB_PASSWORD }
-  ].filter((credential) => !isBlankPassword(credential.password));
-
-  for (const credential of credentialsToSeed) {
-    if (await hasAdminCredential(credential.role)) continue;
-    await upsertAdminCredential(credential.role, credential.password);
-    console.log(`[AUTH] ${credential.role === 'super' ? 'Super Admin' : 'Admin'} credential seeded from environment`);
-  }
+async function seedEnvSuperAdminCredential() {
+  if (isBlankPassword(SUPER_ADMIN_DB_PASSWORD) || await getSuperAdminCredential()) return;
+  await upsertSuperAdminCredential(SUPER_ADMIN_DB_PASSWORD);
+  console.log('[AUTH] Super Admin credential seeded from environment');
 }
 
 async function ensureRequestColumns() {
@@ -1533,7 +1469,7 @@ async function loadData() {
     await sequelize.sync();
     await ensureRequestColumns();
     await migrateLeaderDivision();
-    await seedEnvAdminCredentials();
+    await seedEnvSuperAdminCredential();
     const credits = await MemberPriorityCredit.findAll({ raw: true, where: { day: getPriorityDay() } });
     for (const { username, day, used } of credits) {
       memberPriorityUsage.set(username, { day, used });
@@ -1963,38 +1899,33 @@ app.post('/admin/login', async (req, res) => {
   const password = normalizePassword(rawPassword);
   if (isBlankPassword(password)) return sendError(res, 400, 'PASSWORD_REQUIRED', 'Password diperlukan');
   try {
-    const superCredential = await getAdminCredential('super');
-    const adminCredential = await getAdminCredential('admin');
-    const hasSuperAdminCredential = superCredential && !isBlankPassword(superCredential.password);
-    const hasAdminCredential = adminCredential && !isBlankPassword(adminCredential.password);
-
-    if (!hasSuperAdminCredential && !hasAdminCredential) {
+    const credential = await getSuperAdminCredential();
+    if (!credential) {
       return sendError(
         res,
         500,
         'ADMIN_PASSWORD_NOT_CONFIGURED',
-        'Konfigurasi admin belum diatur di database. Buat Super Admin terlebih dahulu.'
+        'Password Super Admin belum diatur.'
       );
     }
 
-    let role = null;
-    if (hasSuperAdminCredential && await validateCredentialPassword('super', superCredential, password)) role = 'super';
-    else if (hasAdminCredential && await validateCredentialPassword('admin', adminCredential, password)) role = 'admin';
-    else return sendError(res, 401, 'INVALID_PASSWORD', 'Password salah');
+    if (!await verifySuperAdminCredential(credential, password)) {
+      return sendError(res, 401, 'INVALID_PASSWORD', 'Password salah');
+    }
 
-    console.log(`[AUTH] ${role === 'super' ? 'Super Admin' : 'Admin'} login successful`);
-    return startSession(res, role);
+    console.log('[AUTH] Super Admin login successful');
+    return startSession(res, 'super');
   } catch (error) {
     return sendInternalError(res, req.path, error);
   }
 });
 
-app.post('/admin/logout', requireAdmin, (req, res) => {
+app.post('/admin/logout', requireSuperAdmin, (req, res) => {
   const sessionToken = req.headers['x-admin-token'];
   if (sessionToken) {
     sessions.delete(sessionToken);
   }
-  console.log('[AUTH] Admin logged out');
+  console.log('[AUTH] Super Admin logged out');
   res.json({ success: true, message: 'Logout berhasil' });
 });
 
@@ -2004,7 +1935,7 @@ app.get('/admin/status', (req, res) => {
   let role = null;
   let expiresAt = null;
 
-  const validation = validateAdminSession(sessionToken);
+  const validation = validateSuperAdminSession(sessionToken);
   if (validation.ok) {
     isAdmin = true;
     role = validation.session.role;
@@ -2020,7 +1951,7 @@ app.get('/admin/status', (req, res) => {
 
 app.post('/admin/bootstrap-super-admin', async (req, res) => {
   try {
-    if (await hasAdminCredential('super')) {
+    if (await getSuperAdminCredential()) {
       return sendError(res, 409, 'SUPER_ADMIN_ALREADY_CONFIGURED', 'Super Admin sudah dikonfigurasi');
     }
 
@@ -2083,15 +2014,15 @@ app.get('/admin/members', requireSuperAdmin, async (req, res) => {
 
 app.post('/admin/set-password', requireSuperAdmin, async (req, res) => {
   try {
-    const role = normalizeInput(req.body?.role || 'admin').toLowerCase();
-    if (!['admin', 'super', 'member'].includes(role)) {
-      return sendError(res, 400, 'INVALID_ROLE', 'Pilih Admin, Super Admin, atau akun divisi');
+    const role = normalizeInput(req.body?.role).toLowerCase();
+    if (!['super', 'member'].includes(role)) {
+      return sendError(res, 400, 'INVALID_ROLE', 'Pilih Super Admin atau akun divisi');
     }
 
     const password = normalizePassword(req.body?.password ?? '');
     const passwordValidation = role === 'member'
       ? validatePasswordPolicy(password, 'akun', MEMBER_PASSWORD_MIN_LENGTH)
-      : validatePasswordPolicy(password, role);
+      : validatePasswordPolicy(password, 'Super Admin');
     if (!passwordValidation.ok) {
       return sendError(res, passwordValidation.status, passwordValidation.code, passwordValidation.message);
     }
@@ -2110,15 +2041,15 @@ app.post('/admin/set-password', requireSuperAdmin, async (req, res) => {
       });
     }
 
-    await upsertAdminCredential(role, password);
-    const clearedSessions = clearSessions((session) => session.role === role);
-    console.log(`[AUTH] ${role === 'super' ? 'Super Admin' : 'Admin'} password updated in database`);
+    await upsertSuperAdminCredential(password);
+    const clearedSessions = clearSessions((session) => session.role === 'super');
+    console.log('[AUTH] Super Admin password updated in database');
     if (clearedSessions > 0) {
-      console.log(`[AUTH] Cleared ${clearedSessions} active ${role} session(s) after password update`);
+      console.log(`[AUTH] Cleared ${clearedSessions} active Super Admin session(s) after password update`);
     }
     res.json({
       success: true,
-      message: `Password ${role} berhasil disimpan ke database`,
+      message: 'Password Super Admin diperbarui',
       clearedSessions
     });
   } catch (error) {
@@ -2291,7 +2222,7 @@ app.post('/request-song', requireRequester, async (req, res) => {
   }
 });
 
-app.post('/admin/move-request', requireAdmin, serializeQueueMutation(async (req, res) => {
+app.post('/admin/move-request', requireSuperAdmin, serializeQueueMutation(async (req, res) => {
   try {
     if (state.randomQueueEnabled) {
       return sendError(
@@ -2384,7 +2315,7 @@ const promoteRequest = serializeQueueMutation(async (req, res) => {
 });
 
 app.post('/request-priority/:id', requireRequester, promoteRequest);
-app.post('/admin/request-priority/:id', requireAdmin, promoteRequest);
+app.post('/admin/request-priority/:id', requireSuperAdmin, promoteRequest);
 
 app.get('/requests', (req, res) => {
   const { isLocked, lockRemaining } = getLockState();
@@ -2537,12 +2468,6 @@ app.delete('/remove-request/:id', requireRequester, serializeQueueMutation(async
   try {
     const { id } = req.params;
     const session = req.requestSession;
-    if (session.role !== 'super' && !session.account) {
-      return sendError(res, 403, 'SUPER_ADMIN_REQUIRED', 'Hanya Super Admin yang bisa menghapus lagu milik akun lain.', {
-        requiresSuperAdmin: true
-      });
-    }
-
     const index = state.requestQueue.findIndex(req => req.id === id);
     if (index === -1) return sendError(res, 404, 'REQUEST_NOT_FOUND', 'Request tidak ditemukan');
 
@@ -2658,7 +2583,7 @@ app.get('/stats', (req, res) => {
   });
 });
 
-app.post('/admin/request-first', requireAdmin, async (req, res) => {
+app.post('/admin/request-first', requireSuperAdmin, async (req, res) => {
   try {
     return await handleSongRequestEnqueue(req, res, {
       position: 'first',
@@ -2764,12 +2689,11 @@ async function initialize() {
   await loadData();
   app.listen(PORT, () => {
     console.log("=".repeat(50));
-    console.log('=== YouTube Music Bridge Server with Multi-Level Admin (Sequelize) ===');
+    console.log('=== YouTube Music Bridge Server (Sequelize) ===');
     console.log(`[START] Running at: http://localhost:${PORT}`);
     console.log(`[START] Current queue: ${state.requestQueue.length}/${QUEUE_LIMIT} requests`);
     console.log(`[START] Current song: ${state.currentSong.title}`);
     console.log('[START] Super Admin: Full access');
-    console.log('[START] Admin: Can add priority and move only (no delete)');
     console.log(`[START] Queue limit: ${QUEUE_LIMIT} songs`);
     console.log('[START] Auto-refresh: Enabled');
     console.log('[START] Auto "official" tag: Enabled');

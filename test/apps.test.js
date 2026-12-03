@@ -105,10 +105,11 @@ test('only Super Admin can prioritize when the global queue already has five pri
   const { state } = loadApp();
   state.priorityCount = 5;
 
-  state.isAdmin = true;
-  state.adminRole = 'admin';
+  state.account = { name: 'Rina', division: 'office' };
   assert.equal(state.priorityUnavailable, 'Slot prioritas penuh');
 
+  state.account = null;
+  state.isAdmin = true;
   state.adminRole = 'super';
   assert.equal(state.priorityUnavailable, '');
 });
@@ -125,9 +126,6 @@ test('a member can remove their own request and Super Admin can remove any reque
 
   state.account = null;
   state.isAdmin = true;
-  state.adminRole = 'admin';
-  assert.equal(state.canRemoveRequest(other), false);
-
   state.adminRole = 'super';
   assert.equal(state.canRemoveRequest(other), true);
 });
@@ -170,4 +168,7 @@ test('the dedicated password reset opens in member mode and requires one usernam
   });
   assert.equal(state.isAdmin, true);
   assert.equal(state.showPasswordManagementModal, false);
+  state.openPasswordManagementModal();
+  assert.equal(state.passwordManagementRole, 'super');
+  assert.equal(requests.length, 2);
 });

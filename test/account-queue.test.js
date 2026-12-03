@@ -13,7 +13,7 @@ const { Database } = require('sqlite3');
 
 const root = path.resolve(__dirname, '..');
 const password = 'Test password 123';
-const adminPassword = 'Test admin password';
+const legacyAdminPassword = 'Test admin password';
 const beforeMidnight = Date.parse('2026-12-01T16:59:59Z');
 const afterMidnight = beforeMidnight + 1000;
 
@@ -58,7 +58,7 @@ async function testServer(t) {
       env: {
         ...process.env,
         PORT: String(port),
-        ADMIN_PASSWORD: adminPassword,
+        ADMIN_PASSWORD: legacyAdminPassword,
         SUPER_ADMIN_PASSWORD: password,
         BRIDGE_TOKEN: 'test-bridge',
         GEMINI_API_KEY: '',
@@ -77,10 +77,11 @@ async function testServer(t) {
     assert.fail(`Server failed to start\n${log}`);
   }
 
-  async function api(url, { token, body, method = body ? 'POST' : 'GET', bridge = false } = {}) {
+  async function api(url, { token, body, method = body ? 'POST' : 'GET', bridge = false, adminSecret } = {}) {
     const headers = { 'Content-Type': 'application/json' };
     if (token) headers['x-admin-token'] = token;
     if (bridge) headers['x-bridge-token'] = 'test-bridge';
+    if (adminSecret) headers['x-admin-password'] = adminSecret;
     const response = await fetch(baseUrl + url, { method, headers, body: JSON.stringify(body) });
     return { status: response.status, data: response.status === 204 ? null : await response.json() };
   }
@@ -180,14 +181,12 @@ test('accounts keep separate queue space and daily priority credits', async (t) 
   assert.equal((await promote(b, id)).status, 200);
   assert.equal((await queue(b)).priorityCredit.remaining, 1);
   assert.equal((await queue(b)).queue.find((request) => request.id === id).isOwnRequest, true);
-  const regularAdmin = (await api('/admin/login', { body: { password: adminPassword } })).data.token;
   for (const endpoint of ['/queue-info', '/requests']) {
     const findRequest = async (token) =>
       (await api(endpoint, { token })).data.queue.find((request) => request.id === id);
     const foreignRequest = await findRequest(a);
     assert.equal(foreignRequest.isOwnRequest, false);
     assert.deepEqual(foreignRequest.requester, { name: 'Budi', division: 'office' });
-    assert.deepEqual((await findRequest(regularAdmin)).requester, { name: 'Budi', division: 'office' });
     const publicRequest = await findRequest();
     assert.deepEqual(publicRequest.requester, { name: 'Budi', division: 'office' });
     assert.equal(publicRequest.isOwnRequest, undefined);
@@ -298,11 +297,10 @@ test('Super Admin can reset a division account password and revoke only that acc
   const rina = (await register('rina', 'Rina')).data.token;
   const rinaOtherSession = (await login('rina')).data.token;
   const budi = (await register('budi', 'Budi')).data.token;
-  const admin = await adminLogin(adminPassword);
   const superAdmin = await adminLogin(password);
   const newPassword = 'Pengganti password 456';
 
-  for (const token of [rina, admin, null]) {
+  for (const token of [rina, null]) {
     assert.equal((await api('/admin/members', { token })).status, 403);
     assert.equal((await reset(token, 'rina', newPassword)).status, 403);
   }
@@ -323,9 +321,7 @@ test('Super Admin can reset a division account password and revoke only that acc
   assert.equal((await sessionStatus(rina)).status, 401);
   assert.equal((await sessionStatus(rinaOtherSession)).status, 401);
   assert.equal((await sessionStatus(budi)).status, 200);
-  assert.equal((await sessionStatus(admin)).status, 200);
   assert.equal((await sessionStatus(superAdmin)).status, 200);
-  assert.ok(await adminLogin(adminPassword));
   assert.equal((await login('rina')).status, 401);
 
   await stop();
@@ -336,6 +332,34 @@ test('Super Admin can reset a division account password and revoke only that acc
   const { data } = await api('/queue-info', { token: rinaAfterReset.data.token });
   assert.equal(data.priorityCredit.remaining, 2);
   assert.equal(data.queue[0].isOwnRequest, true);
+});
+
+test('a legacy Admin password cannot sign in or authorize queue and bridge routes', async (t) => {
+  const { api, sql } = await testServer(t);
+  await sql(`INSERT OR REPLACE INTO AdminCredentials (role, password, updatedAtMs, createdAt, updatedAt)
+    VALUES ('admin', '${legacyAdminPassword}', 0, '2026-01-01', '2026-01-01');`);
+  const adminSecret = legacyAdminPassword;
+  const legacyLogin = await api('/admin/login', { body: { password: adminSecret } });
+  assert.equal(legacyLogin.status, 401);
+  assert.equal((await api('/get-request', { adminSecret })).status, 403);
+  assert.equal((await api('/request-song', { adminSecret, body: { title: 'Yellow', artist: 'Coldplay' } })).status, 401);
+  assert.equal((await api('/admin/members', { adminSecret })).status, 403);
+
+  const superLogin = await api('/admin/login', { body: { password } });
+  assert.equal(superLogin.status, 200);
+  assert.equal(superLogin.data.role, 'super');
+  const token = superLogin.data.token;
+  assert.equal((await api('/admin/set-password', { token, body: { role: 'admin', password } })).data.error.code, 'INVALID_ROLE');
+  assert.equal((await api('/admin/set-password', { token, body: { password } })).data.error.code, 'INVALID_ROLE');
+  assert.equal((await api('/get-request', { bridge: true })).status, 204);
+  assert.equal((await api('/get-request', { adminSecret: password })).status, 204);
+  assert.equal((await api('/get-request', { token })).status, 204);
+
+  const newPassword = 'New Super Admin password';
+  assert.equal((await api('/admin/set-password', { token, body: { role: 'super', password: newPassword } })).status, 200);
+  assert.equal((await api('/auth/session', { token })).status, 401);
+  assert.equal((await api('/get-request', { adminSecret: password })).status, 403);
+  assert.equal((await api('/get-request', { adminSecret: newPassword })).status, 204);
 });
 
 test('Leader accounts and request snapshots share one division after migration', async (t) => {
