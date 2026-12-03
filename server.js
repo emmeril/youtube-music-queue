@@ -7,7 +7,7 @@ const crypto = require('crypto');
 const { Sequelize, DataTypes, UniqueConstraintError } = require('sequelize');
 const { normalizeSongWithGemini, DEFAULT_MODEL: DEFAULT_GEMINI_MODEL } = require('./gemini-song-normalizer');
 const {
-  DIVISION_QUEUE_LIMIT,
+  ACCOUNT_QUEUE_LIMIT,
   DAILY_PRIORITY_CREDIT_LIMIT,
   getPriorityDay,
   getPriorityStatus
@@ -1119,11 +1119,10 @@ function serializeQueueMutation(handler) {
   return (req, res) => withQueueMutation(() => handler(req, res));
 }
 
-function getDivisionQuota(division) {
+function getAccountQuota(session) {
   return {
-    division,
-    queueCount: state.requestQueue.filter((request) => request.requester?.division === division).length,
-    queueLimit: DIVISION_QUEUE_LIMIT
+    queueCount: state.requestQueue.filter((request) => isRequestOwner(request, session)).length,
+    queueLimit: ACCOUNT_QUEUE_LIMIT
   };
 }
 
@@ -1380,20 +1379,18 @@ async function addRequestToQueue(query, { ip, userAgent, position, isPriority, s
   }
   
   return withQueueMutation(async () => {
-    const division = session.account?.division;
-
     // Cek antrian penuh
     if (state.requestQueue.length >= QUEUE_LIMIT) {
       return { success: false, error: `Antrian penuh (maksimal ${QUEUE_LIMIT} lagu).`, queueLimit: QUEUE_LIMIT };
     }
 
-    if (division && getDivisionQuota(division).queueCount >= DIVISION_QUEUE_LIMIT) {
+    if (session.account && getAccountQuota(session).queueCount >= ACCOUNT_QUEUE_LIMIT) {
       return {
         success: false,
         status: 429,
-        code: 'DIVISION_QUEUE_LIMIT_REACHED',
-        error: `Maksimal ${DIVISION_QUEUE_LIMIT} lagu untuk setiap divisi dalam antrean.`,
-        limit: DIVISION_QUEUE_LIMIT
+        code: 'ACCOUNT_QUEUE_LIMIT_REACHED',
+        error: `Maksimal ${ACCOUNT_QUEUE_LIMIT} lagu per akun dalam antrean.`,
+        limit: ACCOUNT_QUEUE_LIMIT
       };
     }
 
@@ -2620,7 +2617,7 @@ app.get('/queue-info', (req, res) => {
     randomQueueEnabled: state.randomQueueEnabled,
     priorityCount,
     priorityLimit,
-    divisionQuota: account ? getDivisionQuota(account.division) : null,
+    accountQuota: account ? getAccountQuota(viewer) : null,
     priorityCredit: account ? getPriorityCredit(account.username) : null,
     randomQueue: getRandomQueueMeta(),
     totalQueueTime: totalQueueMinutes,

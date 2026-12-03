@@ -97,7 +97,7 @@ async function testServer(t) {
   return { api, start, stop, setClock, sql };
 }
 
-test('accounts share division queue space and keep separate daily priority credits', async (t) => {
+test('accounts keep separate queue space and daily priority credits', async (t) => {
   const { api, stop, start, setClock, sql } = await testServer(t);
   const register = (username, division, name = username) =>
     api('/auth/register', { body: { name, division, username, password } });
@@ -155,8 +155,8 @@ test('accounts share division queue space and keep separate daily priority credi
 
   const pending = await add(b, ...fixtures[6]);
   assert.equal(pending.status, 200);
-  assert.equal((await add(b, ...fixtures[7])).data.error.code, 'DIVISION_QUEUE_LIMIT_REACHED');
-  assert.deepEqual((await queue(a)).divisionQuota, { division: 'office', queueCount: 5, queueLimit: 5 });
+  assert.deepEqual((await queue(a)).accountQuota, { queueCount: 3, queueLimit: 5 });
+  assert.deepEqual((await queue(b)).accountQuota, { queueCount: 2, queueLimit: 5 });
   const id = pending.data.request.id;
   assert.equal((await promote(a, id)).data.error.code, 'REQUEST_OWNER_REQUIRED');
   assert.equal((await promote(b, id)).data.error.code, 'GLOBAL_PRIORITY_LIMIT_REACHED');
@@ -167,7 +167,7 @@ test('accounts share division queue space and keep separate daily priority credi
   assert.equal((await remove(a, firstId)).status, 200);
   const updatedQueue = await queue(a);
   assert.equal(updatedQueue.queue.some((request) => request.id === firstId), false);
-  assert.equal(updatedQueue.divisionQuota.queueCount, 4);
+  assert.equal(updatedQueue.accountQuota.queueCount, 2);
   assert.equal(updatedQueue.priorityCount, 4);
   assert.equal(updatedQueue.priorityCredit.remaining, 0);
   await sql(`CREATE TRIGGER fail_credit BEFORE INSERT ON MemberPriorityCredits
@@ -212,6 +212,43 @@ test('accounts share division queue space and keep separate daily priority credi
   assert.equal((await queue(aAfterRestart)).priorityCredit.remaining, 3);
   assert.equal((await add(aAfterRestart, ...fixtures[7], true)).status, 200);
   assert.equal((await queue(aAfterRestart)).priorityCredit.remaining, 2);
+});
+
+test('two QC accounts can each queue five songs', async (t) => {
+  const { api } = await testServer(t);
+  const register = async (username) => (await api('/auth/register', {
+    body: { name: username, division: 'QC', username, password }
+  })).data.token;
+  const add = (token, [title, artist]) => api('/request-song', { token, body: { title, artist } });
+  const queue = async (token) => (await api('/queue-info', { token })).data;
+  const a = await register('rina.qc');
+  const b = await register('budi.qc');
+  const songs = [
+    ['Yellow', 'Coldplay'], ['Bad Guy', 'Billie Eilish'], ['Hati-Hati di Jalan', 'Tulus'],
+    ['Hampa', 'Ari Lasso'], ['No Surprises', 'Radiohead'], ['Toxic', 'Britney Spears'],
+    ['Bento', 'Iwan Fals'], ['Pupus', 'Dewa 19'], ['Sial', 'Mahalini'],
+    ['Dynamite', 'BTS'], ['September', 'Earth Wind and Fire'], ['Bird Set Free', 'Sia']
+  ];
+  const firstFour = await Promise.all(songs.slice(0, 4).map((song) => add(a, song)));
+  assert.ok(firstFour.every(({ status }) => status === 200));
+  const lastSlot = await Promise.all(songs.slice(4, 6).map((song) => add(a, song)));
+  assert.deepEqual(lastSlot.map(({ status }) => status).sort(), [200, 429]);
+  const deniedIndex = lastSlot.findIndex(({ status }) => status === 429);
+  assert.equal(lastSlot[deniedIndex].data.error.code, 'ACCOUNT_QUEUE_LIMIT_REACHED');
+
+  assert.deepEqual((await queue(b)).accountQuota, { queueCount: 0, queueLimit: 5 });
+  const secondAccount = await Promise.all(songs.slice(6, 11).map((song) => add(b, song)));
+  assert.ok(secondAccount.every(({ status }) => status === 200));
+  assert.deepEqual((await queue(a)).accountQuota, { queueCount: 5, queueLimit: 5 });
+  assert.deepEqual((await queue(b)).accountQuota, { queueCount: 5, queueLimit: 5 });
+  assert.equal((await queue()).queueLength, 10);
+  assert.equal((await add(b, songs[11])).data.error.code, 'ACCOUNT_QUEUE_LIMIT_REACHED');
+
+  const { id } = firstFour[0].data.request;
+  assert.equal((await api(`/remove-request/${id}`, { token: a, method: 'DELETE' })).status, 200);
+  assert.equal((await queue(a)).accountQuota.queueCount, 4);
+  assert.equal((await queue(b)).accountQuota.queueCount, 5);
+  assert.equal((await add(a, songs[4 + deniedIndex])).status, 200);
 });
 
 test('the queue accepts the 200th song and blocks the 201st', async (t) => {
@@ -333,7 +370,9 @@ test('Leader accounts and request snapshots share one division after migration',
   const newAccount = await register('budi.leader', 'leader');
   assert.equal(newAccount.status, 201);
   const { data: queue } = await api('/queue-info', { token: newAccount.data.token });
-  assert.deepEqual(queue.divisionQuota, { division: 'leader', queueCount: 1, queueLimit: 5 });
+  assert.deepEqual(queue.accountQuota, { queueCount: 0, queueLimit: 5 });
+  const ownQueue = await api('/queue-info', { token: login.data.token });
+  assert.deepEqual(ownQueue.data.accountQuota, { queueCount: 1, queueLimit: 5 });
   assert.equal(queue.queue[0].requester.division, 'leader');
   const { data: admin } = await api('/admin/login', { body: { password } });
   const { data: status } = await api('/status', { token: admin.token });

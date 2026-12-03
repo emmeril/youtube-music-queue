@@ -448,19 +448,19 @@
                 </button>
             </div>
 
-            <template x-if="divisionQuota && priorityCredit">
+            <template x-if="accountQuota && priorityCredit">
                 <div class="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-sm text-gray-300">
-                    <span>Kuota divisi <span x-text="divisionQuota.division"></span>
-                        <strong class="text-white" x-text="divisionQuota.queueCount + '/' + divisionQuota.queueLimit + ' lagu'"></strong>
+                    <span>Kuota akun
+                        <strong class="text-white" x-text="accountQuota.queueCount + '/' + accountQuota.queueLimit + ' lagu'"></strong>
                     </span>
                     <span>Kredit akun <strong class="text-white" x-text="priorityCredit.remaining + '/' + priorityCredit.limit"></strong></span>
                 </div>
             </template>
             <p x-show="priorityUnavailable" x-text="priorityUnavailable" class="mt-2 text-sm text-yellow-200" role="status"></p>
-            <p x-show="!divisionQuota && !dataError" class="mt-4 text-sm text-gray-300" role="status">Memuat request Anda…</p>
-            <p x-show="ownRequests.length === 0 && (divisionQuota || dataError)"
+            <p x-show="!accountQuota && !dataError" class="mt-4 text-sm text-gray-300" role="status">Memuat request Anda…</p>
+            <p x-show="ownRequests.length === 0 && (accountQuota || dataError)"
                class="mt-4 rounded-lg border border-gray-700 px-3 py-4 text-sm text-gray-300"
-               x-text="divisionQuota ? 'Belum ada lagu Anda di antrean.' : 'Daftar request gagal dimuat.'"></p>
+               x-text="accountQuota ? 'Belum ada lagu Anda di antrean.' : 'Daftar request gagal dimuat.'"></p>
 
             <ul x-show="ownRequests.length > 0" class="mt-4 space-y-2">
                 <template x-for="item in ownRequests" :key="item.id">
@@ -885,14 +885,14 @@
                 </div>
 
                 <form @submit.prevent="addRequest()" class="mt-5 space-y-4" :aria-busy="isLoading">
-                    <p x-show="divisionQueueFull" class="rounded-lg border border-amber-700 bg-amber-950/40 px-3 py-2 text-sm text-amber-100" role="status"
-                       x-text="'Divisi ' + divisionQuota?.division + ' sudah memiliki ' + divisionQuota?.queueLimit + ' lagu di antrean.'"></p>
+                    <p x-show="accountQueueFull" class="rounded-lg border border-amber-700 bg-amber-950/40 px-3 py-2 text-sm text-amber-100" role="status"
+                       x-text="'Akun Anda sudah memiliki ' + accountQuota?.queueLimit + ' lagu di antrean.'"></p>
                     <div>
                         <label for="priority" class="flex min-h-11 items-center gap-2 text-sm text-yellow-200">
                             <input type="checkbox"
                                    x-model="priorityRequest"
                                    id="priority"
-                                   :disabled="isLoading || divisionQueueFull || Boolean(priorityUnavailable)"
+                                   :disabled="isLoading || accountQueueFull || Boolean(priorityUnavailable)"
                                    aria-describedby="priority-help"
                                    class="h-5 w-5 rounded border-gray-600 bg-gray-700 text-yellow-600 focus:ring-2 focus:ring-yellow-400 disabled:cursor-not-allowed">
                             Masukkan sebagai prioritas
@@ -909,7 +909,7 @@
                                x-ref="addRequestTitleInput"
                                type="text"
                                x-model="newRequest.title"
-                               :disabled="isLoading || divisionQueueFull"
+                               :disabled="isLoading || accountQueueFull"
                                :aria-invalid="showTitleError"
                                aria-describedby="request-title-error request-title-help"
                                placeholder="Contoh: Bad Liar"
@@ -930,7 +930,7 @@
                         <input id="request-artist"
                                type="text"
                                x-model="newRequest.artist"
-                               :disabled="isLoading || divisionQueueFull"
+                               :disabled="isLoading || accountQueueFull"
                                :aria-invalid="showArtistError"
                                aria-describedby="request-artist-error request-artist-help"
                                placeholder="Contoh: Imagine Dragons"
@@ -971,7 +971,7 @@
                             Batal
                         </button>
                         <button type="submit"
-                                :disabled="isLoading || divisionQueueFull || !newRequest.title.trim() || !newRequest.artist.trim() || queue.length >= queueLimit"
+                                :disabled="isLoading || accountQueueFull || !newRequest.title.trim() || !newRequest.artist.trim() || queue.length >= queueLimit"
                                 class="min-h-11 rounded-lg bg-red-700 px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-red-600 focus:outline-none focus:ring-2 focus:ring-red-300 disabled:cursor-not-allowed disabled:opacity-50 sm:min-w-44">
                             <i :class="isLoading ? 'fas fa-spinner fa-spin' : 'fas fa-plus'" class="mr-2" aria-hidden="true"></i>
                             <span x-text="isLoading ? (geminiNormalizationEnabled ? 'Memeriksa...' : 'Menambahkan...') : (queue.length >= queueLimit ? 'Antrean penuh' : (priorityRequest ? 'Tambah Prioritas' : 'Tambah Lagu'))"></span>

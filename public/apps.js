@@ -34,7 +34,7 @@
                 queueLimit: 200,
                 priorityCount: 0,
                 priorityLimit: 5,
-                divisionQuota: null,
+                accountQuota: null,
                 priorityCredit: null,
                 geminiNormalizationEnabled: false,
                 showAddRequestModal: false,
@@ -164,7 +164,7 @@
                     this.adminRole = null;
                     this.adminSessionExpires = null;
                     this.account = null;
-                    this.divisionQuota = null;
+                    this.accountQuota = null;
                     this.priorityCredit = null;
                     this.priorityRequest = false;
                     this.queue = this.queue.map(({ requester, isOwnRequest, ...request }) => ({
@@ -312,7 +312,7 @@
                             this.stats.queueLength = queueData.queueLength || 0;
                             this.priorityCount = queueData.priorityCount ?? 0;
                             this.priorityLimit = queueData.priorityLimit ?? 5;
-                            this.divisionQuota = queueData.divisionQuota || null;
+                            this.accountQuota = queueData.accountQuota || null;
                             this.priorityCredit = queueData.priorityCredit || null;
                             if (this.priorityUnavailable) this.priorityRequest = false;
                             this.queueLimit = queueData.queueLimit || 200;
@@ -339,8 +339,8 @@
                     return this.account ? this.queue.filter((item) => item.isOwnRequest) : [];
                 },
 
-                get divisionQueueFull() {
-                    const quota = this.divisionQuota;
+                get accountQueueFull() {
+                    const quota = this.accountQuota;
                     return quota && quota.queueCount >= quota.queueLimit;
                 },
 
@@ -607,7 +607,7 @@
                 
                 // Add new request
                 async addRequest() {
-                    if (!this.isLoggedIn || this.divisionQueueFull) return;
+                    if (!this.isLoggedIn || this.accountQueueFull) return;
 
                     // Validasi input
                     if (!this.validateInput()) {
