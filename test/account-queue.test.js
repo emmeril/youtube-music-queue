@@ -98,42 +98,83 @@ async function testServer(t) {
   return { api, start, stop, setClock, sql };
 }
 
-test('each member account can have only one song waiting in the shared queue', async (t) => {
-  const { api } = await testServer(t);
+test('a member’s extra songs stay private and enter the shared queue one at a time', async (t) => {
+  const { api, start, stop } = await testServer(t);
   const register = async (username) => (await api('/auth/register', {
     body: { name: 'Rina', division: 'QC', username, password }
   })).data.token;
+  const login = async (username) => (await api('/auth/login', { body: { username, password } })).data.token;
   const add = (token, title, artist, isPriority = false) =>
     api('/request-song', { token, body: { title, artist, isPriority } });
   const firstSession = await register('rina.qc');
-  const secondSession = (await api('/auth/login', {
-    body: { username: 'rina.qc', password }
-  })).data.token;
+  const secondSession = await login('rina.qc');
   const otherAccount = await register('rina.2');
 
   const attempts = await Promise.all([
     add(firstSession, 'Yellow', 'Coldplay'),
     add(secondSession, 'Hampa', 'Ari Lasso')
   ]);
-  assert.deepEqual(attempts.map(({ status }) => status).sort(), [200, 409]);
-  const admitted = attempts.find(({ status }) => status === 200);
-  const rejected = attempts.find(({ status }) => status === 409);
-  assert.equal(rejected.data.error.code, 'ACCOUNT_QUEUE_SLOT_OCCUPIED');
-  const priorityAttempt = await add(secondSession, 'Bad Guy', 'Billie Eilish', true);
-  assert.equal(priorityAttempt.data.error.code, 'ACCOUNT_QUEUE_SLOT_OCCUPIED');
+  assert.deepEqual(attempts.map(({ status }) => status), [200, 200]);
+  assert.deepEqual(attempts.map(({ data }) => data.request.status).sort(), ['pending', 'waiting']);
+  const admitted = attempts.find(({ data }) => data.request.status === 'pending').data.request;
+  const waiting = attempts.find(({ data }) => data.request.status === 'waiting').data.request;
+  const priority = await add(secondSession, 'Bad Guy', 'Billie Eilish', true);
+  assert.equal(priority.data.request.status, 'waiting');
+  assert.equal(priority.data.queuePosition, null);
   const { data } = await api('/queue-info', { token: firstSession });
   assert.equal(data.queueLength, 1);
-  assert.equal(data.accountQuota.remaining, 4);
-  assert.equal(data.priorityCredit.remaining, 3);
+  assert.equal(data.accountQuota.remaining, 2);
+  assert.equal(data.priorityCredit.remaining, 2);
+  assert.equal(data.priorityCount, 0);
+  assert.deepEqual(data.waitingRequests.map(({ id }) => id), [waiting.id, priority.data.request.id]);
+  assert.equal((await api('/requests', { token: firstSession })).data.total, 1);
+  assert.equal((await api('/queue-info')).data.waitingRequests, undefined);
+  assert.deepEqual((await api('/queue-info', { token: otherAccount })).data.waitingRequests, []);
+  assert.equal((await api(`/remove-request/${waiting.id}`, { method: 'DELETE', token: otherAccount })).status, 404);
+  assert.equal((await add(otherAccount, 'Bad Guy', 'Billie Eilish')).data.error.code, 'DUPLICATE_QUEUE_REQUEST');
+  const otherSong = await add(otherAccount, 'Toxic', 'Britney Spears');
+  assert.equal(otherSong.status, 200);
+
+  await stop();
+  await start();
+  const restored = await login('rina.qc');
+  assert.deepEqual((await api('/queue-info', { token: restored })).data.waitingRequests.map(({ id }) => id),
+    [waiting.id, priority.data.request.id]);
 
   const playing = await api('/get-request', { bridge: true });
-  assert.equal(playing.data.id, admitted.data.request.id);
-  assert.equal((await add(secondSession, 'Bad Guy', 'Billie Eilish', true)).status, 200);
-  assert.equal((await add(otherAccount, 'Toxic', 'Britney Spears')).status, 200);
-  const { data: queue } = await api('/queue-info', { token: firstSession });
-  assert.equal(queue.currentRequest.id, admitted.data.request.id);
-  assert.equal(queue.queueLength, 2);
-  assert.equal(queue.queue.filter((request) => request.isOwnRequest).length, 1);
+  assert.equal(playing.data.id, admitted.id);
+  const { data: queue } = await api('/queue-info', { token: restored });
+  assert.equal(queue.currentRequest.id, admitted.id);
+  assert.deepEqual(queue.queue.map(({ id }) => id), [otherSong.data.request.id, waiting.id]);
+  assert.equal(queue.waitingRequests[0].id, priority.data.request.id);
+  assert.equal(queue.accountQuota.remaining, 2);
+
+  assert.equal((await api(`/remove-request/${waiting.id}`, { method: 'DELETE', token: restored })).status, 200);
+  const { data: advanced } = await api('/queue-info', { token: restored });
+  assert.deepEqual(advanced.queue.map(({ id }) => id), [priority.data.request.id, otherSong.data.request.id]);
+  assert.deepEqual(advanced.waitingRequests, []);
+  assert.equal(advanced.priorityCredit.remaining, 2);
+});
+
+test('extra global songs from before the one-slot rule move to the member’s waiting list', async (t) => {
+  const { api, start, stop, sql } = await testServer(t);
+  const account = { name: 'Rina', division: 'QC', username: 'rina', password };
+  const { data: registration } = await api('/auth/register', { body: account });
+  const added = await api('/request-song', {
+    token: registration.token,
+    body: { title: 'Yellow', artist: 'Coldplay' }
+  });
+  assert.equal(added.status, 200);
+
+  await stop();
+  await sql(`INSERT INTO Requests (id, query, time, title, artist, status, requester, queueOrder, createdAt, updatedAt)
+    SELECT 'old-extra', 'Hampa - Ari Lasso', time, 'Hampa', 'Ari Lasso', 'pending', requester, 1, createdAt, updatedAt
+    FROM Requests;`);
+  await start();
+  const { data: session } = await api('/auth/login', { body: { username: account.username, password } });
+  const { data } = await api('/queue-info', { token: session.token });
+  assert.deepEqual(data.queue.map(({ id }) => id), [added.data.request.id]);
+  assert.deepEqual(data.waitingRequests.map(({ id }) => id), ['old-extra']);
 });
 
 test('accounts keep separate daily request and priority allowances', async (t) => {
@@ -277,7 +318,7 @@ test('accounts keep separate daily request and priority allowances', async (t) =
   assert.equal((await queue(aAfterRestart)).accountQuota.remaining, 4);
 });
 
-test('each QC account can submit five songs a day with one waiting at a time', async (t) => {
+test('each member can submit five songs a day before playback starts', async (t) => {
   const { api, setClock } = await testServer(t);
   const register = async (username) => (await api('/auth/register', {
     body: { name: username, division: 'QC', username, password }
@@ -293,24 +334,27 @@ test('each QC account can submit five songs a day with one waiting at a time', a
     ['Bento', 'Iwan Fals'], ['Pupus', 'Dewa 19'], ['Sial', 'Mahalini'],
     ['Dynamite', 'BTS'], ['September', 'Earth Wind and Fire'], ['Bird Set Free', 'Sia']
   ];
+  const firstDay = new Map();
   for (const [token, startIndex] of [[a, 0], [b, 6]]) {
     assert.deepEqual((await queue(token)).accountQuota, { remaining: 5, limit: 5 });
-    for (const song of songs.slice(startIndex, startIndex + 4)) {
+    const ids = [];
+    for (const song of songs.slice(startIndex, startIndex + 5)) {
       const added = await add(token, song);
       assert.equal(added.status, 200);
-      assert.equal((await remove(token, added.data.request.id)).status, 200);
+      ids.push(added.data.request.id);
     }
+    firstDay.set(token, ids);
+    const personalQueue = await queue(token);
+    assert.deepEqual(personalQueue.queue.filter((request) => request.isOwnRequest).map(({ id }) => id), ids.slice(0, 1));
+    assert.deepEqual(personalQueue.waitingRequests.map(({ id }) => id), ids.slice(1));
   }
-  const aFifth = await add(a, songs[4]);
-  const bFifth = await add(b, songs[10]);
-  assert.equal(aFifth.status, 200);
-  assert.equal(bFifth.status, 200);
   assert.deepEqual((await queue(a)).accountQuota, { remaining: 0, limit: 5 });
   assert.deepEqual((await queue(b)).accountQuota, { remaining: 0, limit: 5 });
   assert.equal((await queue()).queueLength, 2);
   assert.equal((await add(b, songs[11])).data.error.code, 'DAILY_REQUEST_LIMIT_REACHED');
 
-  assert.equal((await remove(a, aFifth.data.request.id)).status, 200);
+  assert.equal((await remove(a, firstDay.get(a)[4])).status, 200);
+  assert.equal((await queue(a)).waitingRequests.length, 3);
   assert.equal((await queue(a)).accountQuota.remaining, 0);
   assert.equal((await add(a, songs[5])).data.error.code, 'DAILY_REQUEST_LIMIT_REACHED');
 
@@ -318,15 +362,16 @@ test('each QC account can submit five songs a day with one waiting at a time', a
   assert.equal((await queue(a)).accountQuota.remaining, 5);
   assert.equal((await queue(b)).accountQuota.remaining, 5);
   assert.equal((await add(a, songs[5])).status, 200);
-  assert.equal((await add(b, songs[11])).data.error.code, 'ACCOUNT_QUEUE_SLOT_OCCUPIED');
-  assert.equal((await remove(b, bFifth.data.request.id)).status, 200);
-  assert.equal((await add(b, songs[11])).status, 200);
+  const nextDaySong = await add(b, songs[11]);
+  assert.equal(nextDaySong.status, 200);
   const nextDayQueue = await queue(b);
   assert.equal(nextDayQueue.queue.filter((request) => request.isOwnRequest).length, 1);
+  assert.deepEqual(nextDayQueue.waitingRequests.map(({ id }) => id),
+    [...firstDay.get(b).slice(1), nextDaySong.data.request.id]);
   assert.equal(nextDayQueue.accountQuota.remaining, 4);
 });
 
-test('the queue accepts the 200th song and blocks the 201st', async (t) => {
+test('the 200-song global limit sends a member’s song to their waiting list', async (t) => {
   const { api, sql, stop, start } = await testServer(t);
   await stop();
   await sql(`ALTER TABLE Requests DROP COLUMN requester;
@@ -345,17 +390,59 @@ test('the queue accepts the 200th song and blocks the 201st', async (t) => {
   const member = (await api('/auth/register', {
     body: { name: 'Rina', division: 'finishing', username: 'rina', password }
   })).data.token;
-  const add = (title) => api('/request-song', { token: member, body: { title, artist: 'Coldplay' } });
+  const other = (await api('/auth/register', {
+    body: { name: 'Budi', division: 'finishing', username: 'budi', password }
+  })).data.token;
+  const add = (token, title) => api('/request-song', { token, body: { title, artist: 'Coldplay' } });
 
-  const lastSong = await add('Yellow');
+  const lastSong = await add(member, 'Yellow');
   assert.equal(lastSong.status, 200);
   assert.equal(lastSong.data.queueLimit, 200);
   assert.equal(lastSong.data.remainingSlots, 0);
-  assert.equal((await add('Clocks')).data.error.code, 'QUEUE_FULL');
+  const waitingSong = await add(other, 'Clocks');
+  assert.equal(waitingSong.data.request.status, 'waiting');
+  assert.equal((await add(admin, 'Fix You')).data.error.code, 'QUEUE_FULL');
   const { data } = await api('/queue-info', { token: admin });
   assert.equal(data.queue[0].requester, null);
   assert.equal(data.queue.length, 200);
   assert.equal(data.requestSchedule, undefined);
+  assert.equal((await api('/remove-request/legacy-1', { token: admin, method: 'DELETE' })).status, 200);
+  const { data: updatedQueue } = await api('/queue-info', { token: other });
+  assert.equal(updatedQueue.queueLength, 200);
+  assert.equal(updatedQueue.queue.at(-1).id, waitingSong.data.request.id);
+  assert.deepEqual(updatedQueue.waitingRequests, []);
+});
+
+test('a member’s waiting songs keep their order when the first artist has no global slot', async (t) => {
+  const { api } = await testServer(t);
+  const admin = (await api('/admin/login', { body: { password } })).data.token;
+  const member = (await api('/auth/register', {
+    body: { name: 'Rina', division: 'QC', username: 'rina', password }
+  })).data.token;
+  const add = (token, title, artist = 'Coldplay') => api('/request-song', { token, body: { title, artist } });
+  const globalSongs = [];
+  for (const title of ['Yellow', 'Clocks', 'Fix You']) {
+    const result = await add(admin, title);
+    assert.equal(result.status, 200);
+    globalSongs.push(result.data.request.id);
+  }
+
+  const first = await add(member, 'The Scientist');
+  const second = await add(member, 'Hampa', 'Ari Lasso');
+  assert.equal(first.data.request.status, 'waiting');
+  assert.equal(second.data.request.status, 'waiting');
+  assert.equal((await add(admin, 'Paradise')).data.error.code, 'ARTIST_QUEUE_LIMIT_REACHED');
+  assert.equal((await api(`/remove-request/${globalSongs[0]}`, { token: admin, method: 'DELETE' })).status, 200);
+  const { data: advanced } = await api('/queue-info', { token: member });
+  assert.deepEqual(advanced.queue.map(({ id }) => id), [...globalSongs.slice(1), first.data.request.id]);
+  assert.deepEqual(advanced.waitingRequests.map(({ id }) => id), [second.data.request.id]);
+
+  const cleared = await api('/clear-requests', { token: admin, method: 'DELETE' });
+  assert.equal(cleared.data.clearedCount, 4);
+  const { data: empty } = await api('/queue-info', { token: member });
+  assert.deepEqual(empty.queue, []);
+  assert.deepEqual(empty.waitingRequests, []);
+  assert.equal(empty.accountQuota.remaining, 3);
 });
 
 test('Super Admin can reset a division account password and revoke only that account’s sessions', async (t) => {

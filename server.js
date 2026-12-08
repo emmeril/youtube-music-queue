@@ -340,6 +340,7 @@ let state = {
   activeRequest: null,
   requestLockUntil: 0,
   requestQueue: [],
+  waitingRequests: [],
   history: [],
   stats: {
     totalRequests: 0,
@@ -1101,6 +1102,37 @@ function isRequestOwner(request, session) {
   return Boolean(session?.account && request.requester?.username === session.account.username);
 }
 
+function artistQueueIsFull(queue, artist) {
+  return queue.filter((request) => {
+    const queuedArtist = request.artist || parseSongQuery(request.query).artist;
+    return areLikelySameArtist(queuedArtist, artist);
+  }).length >= MAX_REQUESTS_PER_ARTIST;
+}
+
+function insertQueuedRequest(queue, request, position) {
+  const index = position === 'first' ? 0
+    : request.isPriority ? queue.findLastIndex((item) => item.isPriority) + 1
+    : queue.length;
+  queue.splice(index, 0, request);
+  return index + 1;
+}
+
+function fillQueueFromWaiting(queue, waitingRequests = state.waitingRequests) {
+  const seenAccounts = new Set(queue.map((request) => request.requester?.username));
+  return waitingRequests.filter((request) => {
+    const username = request.requester.username;
+    if (queue.length >= QUEUE_LIMIT || seenAccounts.has(username)) return true;
+
+    // Keep each account's later requests behind its oldest waiting song.
+    seenAccounts.add(username);
+    if (artistQueueIsFull(queue, request.artist)) return true;
+    if (request.isPriority && !getPriorityStatus(queue).allowed) return true;
+
+    insertQueuedRequest(queue, { ...request, status: 'pending' });
+    return false;
+  });
+}
+
 function serializeRequest(request, viewer, { showRequester = false } = {}) {
   if (!request) return null;
   const { requester, ...fields } = request;
@@ -1310,14 +1342,14 @@ async function addRequestToQueue(query, { ip, userAgent, position, isPriority, s
   }
   
   return withQueueMutation(async () => {
-    // Cek antrian penuh
-    if (state.requestQueue.length >= QUEUE_LIMIT) {
+    const username = session.account?.username;
+    const queueFull = state.requestQueue.length >= QUEUE_LIMIT;
+    if (!username && queueFull) {
       return { success: false, error: `Antrian penuh (maksimal ${QUEUE_LIMIT} lagu).`, queueLimit: QUEUE_LIMIT };
     }
 
     const acceptedAt = Date.now();
     const day = getJakartaDay(new Date(acceptedAt));
-    const username = session.account?.username;
     const quota = username ? getDailyAllowance(memberRequestUsage.get(username), day, DAILY_REQUEST_LIMIT) : null;
     if (quota?.remaining === 0) {
       return {
@@ -1328,17 +1360,9 @@ async function addRequestToQueue(query, { ip, userAgent, position, isPriority, s
         limit: DAILY_REQUEST_LIMIT
       };
     }
-    if (username && state.requestQueue.some((request) => isRequestOwner(request, session))) {
-      return {
-        success: false,
-        status: 409,
-        code: 'ACCOUNT_QUEUE_SLOT_OCCUPIED',
-        error: 'Lagu Anda masih antre. Tunggu sampai lagu itu mulai diputar atau hapus dari antrean.'
-      };
-    }
-
     // Cek duplikat di antrian
-    const isDuplicate = state.requestQueue.some((req) => isLikelySameSongQuery(req.query, queryWithOfficial));
+    const isDuplicate = [state.requestQueue, state.waitingRequests].some((queue) =>
+      queue.some((request) => isLikelySameSongQuery(request.query, queryWithOfficial)));
     if (isDuplicate) {
       return { success: false, error: 'Lagu sudah ada atau sangat mirip dalam antrian' };
     }
@@ -1360,13 +1384,8 @@ async function addRequestToQueue(query, { ip, userAgent, position, isPriority, s
       return { success: false, error: 'Lagu ini baru saja diputar. Tunggu 10 menit.', cooldown: '10 menit' };
     }
 
-    // Batas maksimal lagu per artis dalam antrian
-    const sameArtistCount = state.requestQueue.filter((queuedRequest) => {
-      const queuedArtist = queuedRequest.artist || parseSongQuery(queuedRequest.query).artist;
-      return areLikelySameArtist(queuedArtist, parsedQuery.artist);
-    }).length;
-
-    if (sameArtistCount >= MAX_REQUESTS_PER_ARTIST) {
+    const artistFull = artistQueueIsFull(state.requestQueue, parsedQuery.artist);
+    if (!username && artistFull) {
       return {
         success: false,
         error: `Maksimal ${MAX_REQUESTS_PER_ARTIST} lagu untuk artis yang sama dalam antrian`,
@@ -1396,14 +1415,20 @@ async function addRequestToQueue(query, { ip, userAgent, position, isPriority, s
       name: session.role === 'super' ? 'Super Admin' : 'Admin'
     };
 
+    const mustWait = username && (queueFull || artistFull ||
+      state.requestQueue.some((request) => isRequestOwner(request, session)) ||
+      state.waitingRequests.some((request) => isRequestOwner(request, session)));
     const nextQueue = [...state.requestQueue];
-    const insertIndex = position === 'first' ? 0
-      : isPriority ? nextQueue.findLastIndex((request) => request.isPriority) + 1
-      : nextQueue.length;
-    nextQueue.splice(insertIndex, 0, newRequest);
+    const waitingRequests = [...state.waitingRequests];
+    let queuePosition = null;
+    if (mustWait) {
+      newRequest.status = 'waiting';
+      waitingRequests.push(newRequest);
+    } else {
+      queuePosition = insertQueuedRequest(nextQueue, newRequest, position);
+    }
     const requestUsage = quota ? { username, day, used: quota.limit - quota.remaining + 1 } : null;
-    await saveRequests(nextQueue, { requestUsage, priorityCredit: priority.credit });
-    const queuePosition = insertIndex + 1;
+    await saveRequests(nextQueue, { waitingRequests, requestUsage, priorityCredit: priority.credit });
 
     const currentRemainingSeconds = Math.ceil(getLockRemainingMs() / 1000);
 
@@ -1421,7 +1446,7 @@ async function addRequestToQueue(query, { ip, userAgent, position, isPriority, s
         fairRandom: geminiResult.fairRandom
       },
       queuePosition,
-      estimatedWait: calculateWaitTime(queuePosition, currentRemainingSeconds),
+      estimatedWait: mustWait ? null : calculateWaitTime(queuePosition, currentRemainingSeconds),
       queueLimit: QUEUE_LIMIT,
       remainingSlots: QUEUE_LIMIT - state.requestQueue.length
     };
@@ -1461,7 +1486,7 @@ async function handleSongRequestEnqueue(req, res, options = {}) {
 
   return res.json({
     success: true,
-    message: successMessage,
+    message: result.request.status === 'waiting' ? 'Lagu disimpan di Request Saya' : successMessage,
     request: serializeRequest(result.request, session),
     warnings: result.warnings || [],
     normalization: result.normalization,
@@ -1478,7 +1503,8 @@ async function loadMemberRequestUsage() {
   for (const usage of saved) memberRequestUsage.set(usage.username, usage);
 
   // Seed accounts that have requests from today and no stored counter yet.
-  const snapshots = [state.activeRequest, ...state.requestQueue, ...state.history.map((item) => item.request)];
+  const snapshots = [state.activeRequest, ...state.requestQueue, ...state.waitingRequests,
+    ...state.history.map((item) => item.request)];
   const counts = new Map();
   const seen = new Set();
   for (const request of snapshots) {
@@ -1509,9 +1535,11 @@ async function loadData() {
 
     // Load antrian
     const requests = await Request.findAll({ order: [['queueOrder', 'ASC']] });
-    state.requestQueue = requests.map(r => {
+    const queuedAccounts = new Set();
+    let movedToWaiting = false;
+    for (const r of requests) {
       const fairRandom = getRequestFairRandomProfile(r);
-      return {
+      const request = {
         id: r.id,
         query: r.query,
         time: r.time,
@@ -1528,7 +1556,20 @@ async function loadData() {
         fairRandomWeight: fairRandom.weight,
         fairRandomSource: fairRandom.source
       };
-    });
+      const username = request.requester?.username;
+      if (request.status === 'waiting' || (username && queuedAccounts.has(username))) {
+        if (request.status !== 'waiting') movedToWaiting = true;
+        request.status = 'waiting';
+        state.waitingRequests.push(request);
+      } else {
+        if (username) queuedAccounts.add(username);
+        state.requestQueue.push(request);
+      }
+    }
+    if (movedToWaiting) {
+      const nextQueue = [...state.requestQueue];
+      await saveRequests(nextQueue, { waitingRequests: fillQueueFromWaiting(nextQueue) });
+    }
 
     // Load state global
     const appState = await AppState.findByPk('state');
@@ -1636,7 +1677,7 @@ function getPersistenceMetricsSnapshot() {
   };
 }
 
-function getQueueSignature(queue = state.requestQueue) {
+function getQueueSignature(queue = [...state.requestQueue, ...state.waitingRequests]) {
   return JSON.stringify(queue.map((req, index) => ({
     id: req.id,
     query: req.query,
@@ -1697,9 +1738,10 @@ async function persistAppStateNow() {
   lastPersistedAppStateSignature = appStateSignature;
 }
 
-async function saveRequests(queue, { requestUsage, priorityCredit, appStatePayload } = {}) {
+async function saveRequests(queue, { waitingRequests = state.waitingRequests, requestUsage, priorityCredit, appStatePayload } = {}) {
   const startedAt = Date.now();
-  const queueSignature = getQueueSignature(queue);
+  const allRequests = [...queue, ...waitingRequests];
+  const queueSignature = getQueueSignature(allRequests);
   if (queueSignature === lastPersistedQueueSignature) {
     persistenceMetrics.requests.skipped++;
     if (appStatePayload) await saveAppState();
@@ -1707,7 +1749,7 @@ async function saveRequests(queue, { requestUsage, priorityCredit, appStatePaylo
   }
   const appStateSignature = appStatePayload ? getAppStateSignature(appStatePayload) : null;
 
-  const requestsToInsert = queue.map((req, index) => {
+  const requestsToInsert = allRequests.map((req, index) => {
     const fairRandom = getRequestFairRandomProfile(req);
     return {
       id: req.id,
@@ -1751,6 +1793,7 @@ async function saveRequests(queue, { requestUsage, priorityCredit, appStatePaylo
   }
 
   state.requestQueue = queue;
+  state.waitingRequests = waitingRequests;
   if (requestUsage) memberRequestUsage.set(requestUsage.username, requestUsage);
   if (priorityCredit) memberPriorityUsage.set(priorityCredit.username, priorityCredit);
 
@@ -2221,6 +2264,7 @@ app.get('/get-request', requireBridgeClient, serializeQueueMutation(async (req, 
     };
     const totalRequests = state.stats.totalRequests + 1;
     await saveRequests(nextQueue, {
+      waitingRequests: fillQueueFromWaiting(nextQueue),
       appStatePayload: {
         ...buildAppStatePayload(),
         ...playback,
@@ -2505,17 +2549,17 @@ app.delete('/remove-request/:id', requireRequester, serializeQueueMutation(async
   try {
     const { id } = req.params;
     const session = req.requestSession;
-    const index = state.requestQueue.findIndex(req => req.id === id);
-    if (index === -1) return sendError(res, 404, 'REQUEST_NOT_FOUND', 'Request tidak ditemukan');
-
-    const removed = state.requestQueue[index];
+    const queued = state.requestQueue.find((request) => request.id === id);
+    const removed = queued || state.waitingRequests.find((request) => request.id === id &&
+      (session.role === 'super' || isRequestOwner(request, session)));
+    if (!removed) return sendError(res, 404, 'REQUEST_NOT_FOUND', 'Request tidak ditemukan');
     if (session.role !== 'super' && !isRequestOwner(removed, session)) {
       return sendError(res, 403, 'REQUEST_OWNER_REQUIRED', 'Anda hanya bisa menghapus lagu yang Anda ajukan.');
     }
 
-    const nextQueue = [...state.requestQueue];
-    nextQueue.splice(index, 1);
-    await saveRequests(nextQueue);
+    const nextQueue = state.requestQueue.filter((request) => request.id !== id);
+    const waitingRequests = state.waitingRequests.filter((request) => request.id !== id);
+    await saveRequests(nextQueue, { waitingRequests: fillQueueFromWaiting(nextQueue, waitingRequests) });
     console.log(`[QUEUE] Request removed: "${removed.query}"`);
     res.json({ 
       success: true, 
@@ -2532,7 +2576,7 @@ app.delete('/remove-request/:id', requireRequester, serializeQueueMutation(async
 
 app.delete('/clear-requests', requireSuperAdmin, serializeQueueMutation(async (req, res) => {
   try {
-    const previousCount = state.requestQueue.length;
+    const previousCount = state.requestQueue.length + state.waitingRequests.length;
     if (state.activeRequest) {
       await finalizeAndArchiveActiveRequest('cleared', { clearedAt: Date.now() });
     }
@@ -2541,7 +2585,7 @@ app.delete('/clear-requests', requireSuperAdmin, serializeQueueMutation(async (r
     
     clearSongEndTimeout();
     
-    await saveRequests([], { appStatePayload: buildAppStatePayload() });
+    await saveRequests([], { waitingRequests: [], appStatePayload: buildAppStatePayload() });
     console.log(`[QUEUE] Cleared ${previousCount} requests`);
     res.json({ 
       success: true, 
@@ -2576,6 +2620,8 @@ app.get('/queue-info', (req, res) => {
     currentRequest: serializeRequest(state.activeRequest, viewer),
     currentSong: state.currentSong,
     queue: queueWithEstimate.map((request) => serializeRequest(request, viewer, { showRequester: true })),
+    waitingRequests: username ? state.waitingRequests.filter((request) => isRequestOwner(request, viewer))
+      .map((request) => serializeRequest(request, viewer)) : undefined,
     queueLength: state.requestQueue.length,
     randomQueueEnabled: state.randomQueueEnabled,
     priorityCount,

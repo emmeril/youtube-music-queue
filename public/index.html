@@ -32,6 +32,24 @@
             cursor: not-allowed;
             opacity: 0.65;
         }
+        .password-field { position: relative; }
+        .password-field input { padding-inline-end: 3.25rem; }
+        .password-field input::-ms-reveal { display: none; }
+        .password-toggle {
+            position: absolute;
+            inset-block: 0;
+            inset-inline-end: 0;
+            min-width: 44px;
+            display: grid;
+            place-items: center;
+            border-radius: 0.5rem;
+            color: #d1d5db;
+            cursor: pointer;
+        }
+        .password-toggle:hover:not(:disabled) { background: #1f2937; color: #fff; }
+        .password-toggle:active:not(:disabled) { background: #374151; }
+        .password-toggle:focus-visible { outline-offset: -4px; }
+        .password-toggle:disabled { cursor: not-allowed; opacity: 0.55; }
         .panel-surface {
             background: rgba(255, 255, 255, 0.05);
             border: 1px solid rgba(255, 255, 255, 0.1);
@@ -451,7 +469,7 @@
             <p x-show="!accountQuota && !dataError" class="mt-4 text-sm text-gray-300" role="status">Memuat request Anda…</p>
             <p x-show="ownRequests.length === 0 && (accountQuota || dataError)"
                class="mt-4 rounded-lg border border-gray-700 px-3 py-4 text-sm text-gray-300"
-               x-text="accountQuota ? 'Belum ada lagu Anda di antrean.' : 'Daftar request gagal dimuat.'"></p>
+               x-text="accountQuota ? 'Belum ada lagu yang menunggu.' : 'Daftar request gagal dimuat.'"></p>
 
             <ul x-show="ownRequests.length > 0" class="mt-4 space-y-2">
                 <template x-for="item in ownRequests" :key="item.id">
@@ -459,19 +477,19 @@
                         <div class="min-w-0 flex-1 basis-44">
                             <p class="break-words text-sm font-semibold text-white" x-text="item.query"></p>
                             <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-300">
-                                <span x-text="'Posisi #' + item.position + ' di antrean'"></span>
+                                <span x-text="item.status === 'waiting' ? 'Menunggu slot di antrean global' : 'Posisi #' + item.position + ' di antrean global'"></span>
                                 <span x-show="item.isPriority" class="font-medium text-yellow-200">Prioritas</span>
                             </div>
                         </div>
                         <div class="flex flex-wrap items-center gap-2">
-                            <button x-show="!item.isPriority" type="button" @click="promoteRequestToPriority(item)"
+                            <button x-show="canPromoteRequest(item)" type="button" @click="promoteRequestToPriority(item)"
                                     :disabled="Boolean(priorityUnavailable)"
                                     :aria-label="'Jadikan ' + (item.title || item.query) + ' prioritas'"
                                     class="rounded-lg px-3 text-sm font-medium text-yellow-200 hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-60">
                                 Prioritaskan
                             </button>
                             <button type="button" @click="removeRequest(item)"
-                                    :aria-label="'Hapus ' + (item.title || item.query) + ' dari antrean'"
+                                    :aria-label="'Hapus ' + (item.title || item.query) + (item.status === 'waiting' ? ' dari Request Saya' : ' dari antrean')"
                                     class="rounded-lg px-3 text-sm font-medium text-red-200 hover:bg-red-950">
                                 Hapus
                             </button>
@@ -872,7 +890,8 @@
                         <h2 id="add-request-title" class="text-xl font-bold text-white md:text-2xl">
                             <i class="fas fa-plus-circle mr-2 text-green-400" aria-hidden="true"></i>Tambah Lagu
                         </h2>
-                        <p id="add-request-description" class="mt-1 text-sm text-gray-300">Masukkan judul dan artis untuk menambahkannya ke antrean.</p>
+                        <p id="add-request-description" class="mt-1 text-sm text-gray-300"
+                           x-text="account ? 'Lagu yang menunggu slot akan tersimpan di Request Saya.' : 'Masukkan judul dan artis untuk menambahkannya ke antrean.'"></p>
                     </div>
                     <button type="button"
                             @click="closeAddRequestModal()"
@@ -949,7 +968,7 @@
                         Gemini memeriksa lagu dan mengatur bobot antrean.
                     </div>
 
-                    <div class="rounded-lg border border-gray-700 bg-gray-900/50 p-3">
+                    <div x-show="isAdmin" class="rounded-lg border border-gray-700 bg-gray-900/50 p-3">
                         <div class="mb-1 flex items-center justify-between">
                             <span class="text-sm text-gray-300">Antrean</span>
                             <span class="font-medium text-white" x-text="queue.length + '/' + queueLimit"></span>
@@ -971,10 +990,10 @@
                             Batal
                         </button>
                         <button type="submit"
-                                :disabled="isLoading || requestQuotaExhausted || !newRequest.title.trim() || !newRequest.artist.trim() || queue.length >= queueLimit"
+                                :disabled="isLoading || requestQuotaExhausted || !newRequest.title.trim() || !newRequest.artist.trim() || adminQueueFull"
                                 class="min-h-11 rounded-lg bg-red-700 px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-red-600 focus:outline-none focus:ring-2 focus:ring-red-300 disabled:cursor-not-allowed disabled:opacity-50 sm:min-w-44">
                             <i :class="isLoading ? 'fas fa-spinner fa-spin' : 'fas fa-plus'" class="mr-2" aria-hidden="true"></i>
-                            <span x-text="isLoading ? (geminiNormalizationEnabled ? 'Memeriksa...' : 'Menambahkan...') : (queue.length >= queueLimit ? 'Antrean penuh' : (priorityRequest ? 'Tambah Prioritas' : 'Tambah Lagu'))"></span>
+                            <span x-text="isLoading ? (geminiNormalizationEnabled ? 'Memeriksa...' : 'Menambahkan...') : (adminQueueFull ? 'Antrean penuh' : (priorityRequest ? 'Tambah Prioritas' : 'Tambah Lagu'))"></span>
                         </button>
                     </div>
                 </form>
@@ -1039,10 +1058,19 @@
 
                     <div>
                         <label for="account-password" class="mb-1 block text-sm font-medium text-gray-200">Password</label>
-                        <input id="account-password" x-ref="authPassword" x-model="authForm.password" type="password"
-                               :autocomplete="authMode === 'register' ? 'new-password' : 'current-password'" required
-                               :minlength="authMode === 'register' ? 8 : null" :maxlength="authMode === 'super' ? null : 100"
-                               :disabled="isSubmittingAuth" class="account-field">
+                        <div class="password-field">
+                            <input id="account-password" x-ref="authPassword" x-model="authForm.password"
+                                   type="password" :type="showAuthPassword ? 'text' : 'password'"
+                                   :autocomplete="authMode === 'register' ? 'new-password' : 'current-password'"
+                                   autocapitalize="none" spellcheck="false" required
+                                   :minlength="authMode === 'register' ? 8 : null" :maxlength="authMode === 'super' ? null : 100"
+                                   :disabled="isSubmittingAuth" class="account-field">
+                            <button type="button" class="password-toggle" aria-controls="account-password"
+                                    :aria-label="showAuthPassword ? 'Sembunyikan password' : 'Lihat password'"
+                                    :disabled="isSubmittingAuth" @click="showAuthPassword = !showAuthPassword">
+                                <i class="fas" :class="showAuthPassword ? 'fa-eye-slash' : 'fa-eye'" aria-hidden="true"></i>
+                            </button>
+                        </div>
                         <p x-show="authMode === 'register'" class="mt-1 text-xs text-gray-300">Minimal 8 karakter.</p>
                     </div>
 
@@ -1108,16 +1136,34 @@
                     </div>
                     <div>
                         <label for="managed-password" class="mb-1 block text-sm font-medium text-gray-200">Password baru</label>
-                        <input id="managed-password" x-ref="managedPasswordInput" x-model="passwordManagementValue" type="password" autocomplete="new-password"
-                               :minlength="passwordManagementRole === 'member' ? 8 : 4" maxlength="100" required
-                               :disabled="passwordManagementBlocked" aria-describedby="managed-password-help" class="account-field">
+                        <div class="password-field">
+                            <input id="managed-password" x-ref="managedPasswordInput" x-model="passwordManagementValue"
+                                   type="password" :type="showManagedPassword ? 'text' : 'password'"
+                                   autocomplete="new-password" autocapitalize="none" spellcheck="false"
+                                   :minlength="passwordManagementRole === 'member' ? 8 : 4" maxlength="100" required
+                                   :disabled="passwordManagementBlocked" aria-describedby="managed-password-help" class="account-field">
+                            <button type="button" class="password-toggle" aria-controls="managed-password"
+                                    :aria-label="showManagedPassword ? 'Sembunyikan password baru' : 'Lihat password baru'"
+                                    :disabled="passwordManagementBlocked" @click="showManagedPassword = !showManagedPassword">
+                                <i class="fas" :class="showManagedPassword ? 'fa-eye-slash' : 'fa-eye'" aria-hidden="true"></i>
+                            </button>
+                        </div>
                         <p id="managed-password-help" class="mt-1 text-xs text-gray-300"
                            x-text="'Minimal ' + (passwordManagementRole === 'member' ? 8 : 4) + ' karakter.'"></p>
                     </div>
                     <div>
                         <label for="managed-password-confirm" class="mb-1 block text-sm font-medium text-gray-200">Konfirmasi password baru</label>
-                        <input id="managed-password-confirm" x-model="passwordManagementConfirm" type="password" autocomplete="new-password"
-                               maxlength="100" required :disabled="passwordManagementBlocked" class="account-field">
+                        <div class="password-field">
+                            <input id="managed-password-confirm" x-model="passwordManagementConfirm"
+                                   type="password" :type="showManagedPasswordConfirm ? 'text' : 'password'"
+                                   autocomplete="new-password" autocapitalize="none" spellcheck="false"
+                                   maxlength="100" required :disabled="passwordManagementBlocked" class="account-field">
+                            <button type="button" class="password-toggle" aria-controls="managed-password-confirm"
+                                    :aria-label="showManagedPasswordConfirm ? 'Sembunyikan konfirmasi password' : 'Lihat konfirmasi password'"
+                                    :disabled="passwordManagementBlocked" @click="showManagedPasswordConfirm = !showManagedPasswordConfirm">
+                                <i class="fas" :class="showManagedPasswordConfirm ? 'fa-eye-slash' : 'fa-eye'" aria-hidden="true"></i>
+                            </button>
+                        </div>
                     </div>
                     <p class="text-xs text-gray-300">Sesi akun yang dipilih akan berakhir setelah password disimpan.</p>
                     <p x-show="passwordManagementError" x-text="passwordManagementError"

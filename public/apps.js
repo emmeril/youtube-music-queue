@@ -11,6 +11,7 @@
                 },
                 activeRequest: null,
                 queue: [],
+                waitingRequests: [],
                 history: [],
                 stats: {
                     queueLength: 0,
@@ -66,6 +67,7 @@
                 showAuthModal: false,
                 authMode: 'login',
                 authForm: { name: '', division: '', username: '', password: '' },
+                showAuthPassword: false,
                 authError: '',
                 isSubmittingAuth: false,
                 resumeAddAfterLogin: false,
@@ -75,6 +77,8 @@
                 passwordManagementAccounts: null,
                 passwordManagementValue: '',
                 passwordManagementConfirm: '',
+                showManagedPassword: false,
+                showManagedPasswordConfirm: false,
                 passwordManagementError: '',
                 passwordAccountsError: '',
                 isLoadingManagedAccounts: false,
@@ -167,6 +171,7 @@
                     this.accountQuota = null;
                     this.priorityCredit = null;
                     this.priorityRequest = false;
+                    this.waitingRequests = [];
                     this.queue = this.queue.map(({ requester, isOwnRequest, ...request }) => ({
                         ...request,
                         requester: requester ? { name: requester.name, division: requester.division } : null
@@ -309,6 +314,7 @@
                         if (queueResult.ok) {
                             const queueData = queueResult.data || {};
                             this.queue = Array.isArray(queueData.queue) ? queueData.queue : [];
+                            this.waitingRequests = Array.isArray(queueData.waitingRequests) ? queueData.waitingRequests : [];
                             this.stats.queueLength = queueData.queueLength || 0;
                             this.priorityCount = queueData.priorityCount ?? 0;
                             this.priorityLimit = queueData.priorityLimit ?? 5;
@@ -336,11 +342,15 @@
                 },
 
                 get ownRequests() {
-                    return this.account ? this.queue.filter((item) => item.isOwnRequest) : [];
+                    return this.account ? [...this.queue.filter((item) => item.isOwnRequest), ...this.waitingRequests] : [];
                 },
 
                 get requestQuotaExhausted() {
                     return this.accountQuota?.remaining === 0;
+                },
+
+                get adminQueueFull() {
+                    return this.isAdmin && this.queue.length >= this.queueLimit;
                 },
 
                 get priorityUnavailable() {
@@ -351,7 +361,7 @@
                 },
 
                 canPromoteRequest(item) {
-                    return !item.isPriority && (this.isAdmin || item.isOwnRequest);
+                    return item.status !== 'waiting' && !item.isPriority && (this.isAdmin || item.isOwnRequest);
                 },
 
                 canRemoveRequest(item) {
@@ -375,6 +385,7 @@
                     this.authMode = mode;
                     this.authError = '';
                     this.authForm.password = '';
+                    this.showAuthPassword = false;
                     const focusRef = { login: 'authUsername', register: 'authName', super: 'authPassword' };
                     this.$nextTick(() => this.$refs[focusRef[mode]]?.focus());
                 },
@@ -385,6 +396,7 @@
                     this.showAuthModal = false;
                     this.resumeAddAfterLogin = false;
                     this.authForm = { name: '', division: '', username: '', password: '' };
+                    this.showAuthPassword = false;
                     this.$nextTick(() => this.$refs[trigger]?.focus());
                 },
 
@@ -422,6 +434,8 @@
                 clearManagedPasswordFields() {
                     this.passwordManagementValue = '';
                     this.passwordManagementConfirm = '';
+                    this.showManagedPassword = false;
+                    this.showManagedPasswordConfirm = false;
                     this.passwordManagementError = '';
                 },
 
@@ -614,7 +628,7 @@
                     }
                     
                     // Cek batas antrian lokal
-                    if (this.queue.length >= this.queueLimit) {
+                    if (this.adminQueueFull) {
                         this.showToast(`Antrean penuh. Maksimal ${this.queueLimit} lagu`, 'warning');
                         return;
                     }
@@ -647,7 +661,9 @@
                             
                             await this.loadData();
                             
-                            if (result.data?.normalization?.changed) {
+                            if (result.data?.request?.status === 'waiting') {
+                                this.showToast(result.data.message, 'success');
+                            } else if (result.data?.normalization?.changed) {
                                 const normalizedSong = result.data?.request;
                                 this.showToast(
                                     `Gemini memperbaiki: ${normalizedSong?.title} - ${normalizedSong?.artist} (#${result.data?.queuePosition})`,
@@ -670,7 +686,7 @@
                 
                 async removeRequest(item) {
                     if (!this.canRemoveRequest(item)) return;
-                    if (!confirm('Hapus lagu ini dari antrean?')) return;
+                    if (!confirm(item.status === 'waiting' ? 'Hapus lagu ini dari Request Saya?' : 'Hapus lagu ini dari antrean?')) return;
                     
                     try {
                         const result = await this.apiRequest(`/remove-request/${item.id}`, {
@@ -754,7 +770,7 @@
                         return;
                     }
                     
-                    if (!confirm(`Hapus ${this.queue.length} lagu dari antrean?`)) return;
+                    if (!confirm('Hapus semua lagu di antrean global dan yang menunggu di Request Saya?')) return;
                     
                     try {
                         const result = await this.apiRequest('/clear-requests', {
@@ -1015,6 +1031,7 @@
                 async submitAuth() {
                     if (this.isSubmittingAuth) return;
                     this.isSubmittingAuth = true;
+                    this.showAuthPassword = false;
                     this.authError = '';
                     const { name, division, username, password } = this.authForm;
                     const requests = {

@@ -77,17 +77,42 @@ test('add song modal returns focus to the member’s add button', () => {
   assert.equal(triggerFocusCount, 1);
 });
 
-test('Request Saya only lists requests marked as owned by the signed-in member', () => {
+test('Request Saya includes the member’s global song and their personal waiting songs', () => {
   const { state } = loadApp();
   const first = { id: 'first', isOwnRequest: true };
   const second = { id: 'second', isOwnRequest: false };
+  const waiting = { id: 'waiting', isOwnRequest: true, status: 'waiting' };
   state.queue = [first, second];
+  state.waitingRequests = [waiting];
   assert.equal(state.ownRequests.length, 0);
 
   state.account = { username: 'rina', division: 'office' };
-  assert.equal(state.ownRequests.length, 1);
+  assert.equal(state.ownRequests.length, 2);
   assert.equal(state.ownRequests[0], first);
+  assert.equal(state.ownRequests[1], waiting);
   assert.equal(state.queue.length, 2);
+  assert.equal(state.canPromoteRequest(waiting), false);
+  assert.equal(state.canRemoveRequest(waiting), true);
+});
+
+test('members can submit a waiting song while the global queue is full', async () => {
+  const { state } = loadApp();
+  state.account = { username: 'rina', division: 'office' };
+  state.queue = [{ id: 'first', isOwnRequest: true }];
+  state.queueLimit = 1;
+  state.newRequest = { title: 'Yellow', artist: 'Coldplay' };
+  state.$nextTick = () => {};
+  state.loadData = async () => {};
+  const requests = [];
+  state.apiRequest = async (url, options) => {
+    requests.push({ url, options });
+    return { ok: true, data: { request: { status: 'waiting' }, message: 'Lagu disimpan di Request Saya' } };
+  };
+
+  await state.addRequest();
+  assert.equal(requests[0]?.url, '/request-song');
+  assert.equal(JSON.parse(requests[0].options.body).title, 'Yellow');
+  assert.equal(state.toast.message, 'Lagu disimpan di Request Saya');
 });
 
 test('opening the add song form while signed out opens the account dialog', () => {
@@ -99,6 +124,21 @@ test('opening the add song form while signed out opens the account dialog', () =
   assert.equal(state.showAddRequestModal, false);
   assert.equal(state.showAuthModal, true);
   assert.equal(state.resumeAddAfterLogin, true);
+});
+
+test('changing modes or closing the account dialog masks the password again', () => {
+  const { state } = loadApp();
+  state.$nextTick = () => {};
+
+  state.openAuthModal();
+  assert.equal(state.showAuthPassword, false);
+  state.showAuthPassword = true;
+  state.setAuthMode('register');
+  assert.equal(state.showAuthPassword, false);
+
+  state.showAuthPassword = true;
+  state.closeAuthModal();
+  assert.equal(state.showAuthPassword, false);
 });
 
 test('only Super Admin can prioritize when the global queue already has five priority songs', () => {
@@ -171,4 +211,16 @@ test('the dedicated password reset opens in member mode and requires one usernam
   state.openPasswordManagementModal();
   assert.equal(state.passwordManagementRole, 'super');
   assert.equal(requests.length, 2);
+});
+
+test('clearing the password management fields masks both passwords again', () => {
+  const { state } = loadApp();
+  assert.equal(state.showManagedPassword, false);
+  assert.equal(state.showManagedPasswordConfirm, false);
+
+  state.showManagedPassword = true;
+  state.showManagedPasswordConfirm = true;
+  state.clearManagedPasswordFields();
+  assert.equal(state.showManagedPassword, false);
+  assert.equal(state.showManagedPasswordConfirm, false);
 });
