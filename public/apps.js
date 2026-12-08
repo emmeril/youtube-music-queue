@@ -339,15 +339,14 @@
                     return this.account ? this.queue.filter((item) => item.isOwnRequest) : [];
                 },
 
-                get accountQueueFull() {
-                    const quota = this.accountQuota;
-                    return quota && quota.queueCount >= quota.queueLimit;
+                get requestQuotaExhausted() {
+                    return this.accountQuota?.remaining === 0;
                 },
 
                 get priorityUnavailable() {
                     if (this.isAdmin && this.adminRole === 'super') return '';
                     if (this.priorityCount >= this.priorityLimit) return 'Slot prioritas penuh';
-                    if (this.priorityCredit?.remaining === 0) return 'Kredit akun habis sampai pukul 00.00 WIB';
+                    if (this.priorityCredit?.remaining === 0) return 'Kredit prioritas habis sampai pukul 00.00 WIB';
                     return '';
                 },
 
@@ -607,7 +606,7 @@
                 
                 // Add new request
                 async addRequest() {
-                    if (!this.isLoggedIn || this.accountQueueFull) return;
+                    if (!this.isLoggedIn || this.requestQuotaExhausted) return;
 
                     // Validasi input
                     if (!this.validateInput()) {

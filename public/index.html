@@ -440,10 +440,11 @@
 
             <template x-if="accountQuota && priorityCredit">
                 <div class="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-sm text-gray-300">
-                    <span>Kuota akun
-                        <strong class="text-white" x-text="accountQuota.queueCount + '/' + accountQuota.queueLimit + ' lagu'"></strong>
+                    <span>Sisa jatah lagu hari ini
+                        <strong class="text-white" x-text="accountQuota.remaining + '/' + accountQuota.limit"></strong>
                     </span>
-                    <span>Kredit akun <strong class="text-white" x-text="priorityCredit.remaining + '/' + priorityCredit.limit"></strong></span>
+                    <span>Kredit prioritas <strong class="text-white" x-text="priorityCredit.remaining + '/' + priorityCredit.limit"></strong></span>
+                    <span>Reset pukul 00.00 WIB</span>
                 </div>
             </template>
             <p x-show="priorityUnavailable" x-text="priorityUnavailable" class="mt-2 text-sm text-yellow-200" role="status"></p>
@@ -883,20 +884,21 @@
                 </div>
 
                 <form @submit.prevent="addRequest()" class="mt-5 space-y-4" :aria-busy="isLoading">
-                    <p x-show="accountQueueFull" class="rounded-lg border border-amber-700 bg-amber-950/40 px-3 py-2 text-sm text-amber-100" role="status"
-                       x-text="'Akun Anda sudah memiliki ' + accountQuota?.queueLimit + ' lagu di antrean.'"></p>
+                    <p x-show="requestQuotaExhausted" class="rounded-lg border border-amber-700 bg-amber-950/40 px-3 py-2 text-sm text-amber-100" role="status">
+                        Jatah lagu hari ini habis. Terisi kembali pukul 00.00 WIB.
+                    </p>
                     <div>
                         <label for="priority" class="flex min-h-11 items-center gap-2 text-sm text-yellow-200">
                             <input type="checkbox"
                                    x-model="priorityRequest"
                                    id="priority"
-                                   :disabled="isLoading || accountQueueFull || Boolean(priorityUnavailable)"
+                                   :disabled="isLoading || requestQuotaExhausted || Boolean(priorityUnavailable)"
                                    aria-describedby="priority-help"
                                    class="h-5 w-5 rounded border-gray-600 bg-gray-700 text-yellow-600 focus:ring-2 focus:ring-yellow-400 disabled:cursor-not-allowed">
                             Masukkan sebagai prioritas
                         </label>
                         <p id="priority-help" x-show="priorityUnavailable || priorityCredit" class="text-xs text-gray-300"
-                           x-text="priorityUnavailable || (priorityCredit ? 'Sisa ' + priorityCredit.remaining + '/' + priorityCredit.limit + ' kredit akun. Reset pukul 00.00 WIB.' : '')"></p>
+                           x-text="priorityUnavailable || (priorityCredit ? 'Sisa ' + priorityCredit.remaining + '/' + priorityCredit.limit + ' kredit prioritas. Reset pukul 00.00 WIB.' : '')"></p>
                     </div>
 
                     <div>
@@ -907,7 +909,7 @@
                                x-ref="addRequestTitleInput"
                                type="text"
                                x-model="newRequest.title"
-                               :disabled="isLoading || accountQueueFull"
+                               :disabled="isLoading || requestQuotaExhausted"
                                :aria-invalid="showTitleError"
                                aria-describedby="request-title-error request-title-help"
                                placeholder="Contoh: Bad Liar"
@@ -928,7 +930,7 @@
                         <input id="request-artist"
                                type="text"
                                x-model="newRequest.artist"
-                               :disabled="isLoading || accountQueueFull"
+                               :disabled="isLoading || requestQuotaExhausted"
                                :aria-invalid="showArtistError"
                                aria-describedby="request-artist-error request-artist-help"
                                placeholder="Contoh: Imagine Dragons"
@@ -969,7 +971,7 @@
                             Batal
                         </button>
                         <button type="submit"
-                                :disabled="isLoading || accountQueueFull || !newRequest.title.trim() || !newRequest.artist.trim() || queue.length >= queueLimit"
+                                :disabled="isLoading || requestQuotaExhausted || !newRequest.title.trim() || !newRequest.artist.trim() || queue.length >= queueLimit"
                                 class="min-h-11 rounded-lg bg-red-700 px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-red-600 focus:outline-none focus:ring-2 focus:ring-red-300 disabled:cursor-not-allowed disabled:opacity-50 sm:min-w-44">
                             <i :class="isLoading ? 'fas fa-spinner fa-spin' : 'fas fa-plus'" class="mr-2" aria-hidden="true"></i>
                             <span x-text="isLoading ? (geminiNormalizationEnabled ? 'Memeriksa...' : 'Menambahkan...') : (queue.length >= queueLimit ? 'Antrean penuh' : (priorityRequest ? 'Tambah Prioritas' : 'Tambah Lagu'))"></span>

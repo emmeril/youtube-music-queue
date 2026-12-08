@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { getPriorityStatus, getPriorityDay } = require('../priority-policy');
+const { getPriorityStatus, getJakartaDay } = require('../priority-policy');
 
 function queueWithPriorityCount(count) {
   return Array.from({ length: count }, (_, index) => ({
@@ -19,7 +19,7 @@ test('five priority songs fill the global slots available to other accounts', ()
   assert.deepEqual(full, { allowed: false, priorityCount: 5, limit: 5 });
 });
 
-test('the priority credit date changes at midnight in Jakarta', () => {
-  assert.equal(getPriorityDay(new Date('2026-12-01T16:59:59Z')), '2026-12-01');
-  assert.equal(getPriorityDay(new Date('2026-12-01T17:00:00Z')), '2026-12-02');
+test('the allowance date changes at midnight in Jakarta', () => {
+  assert.equal(getJakartaDay(new Date('2026-12-01T16:59:59Z')), '2026-12-01');
+  assert.equal(getJakartaDay(new Date('2026-12-01T17:00:00Z')), '2026-12-02');
 });

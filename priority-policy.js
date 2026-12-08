@@ -1,12 +1,12 @@
 'use strict';
 
-const ACCOUNT_QUEUE_LIMIT = 5;
+const DAILY_REQUEST_LIMIT = 5;
 const DAILY_PRIORITY_CREDIT_LIMIT = 3;
 const GLOBAL_PRIORITY_LIMIT = 5;
-const priorityDateFormat = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' });
+const jakartaDateFormat = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' });
 
-function getPriorityDay(now = new Date(Date.now())) {
-  return priorityDateFormat.format(now);
+function getJakartaDay(now = new Date(Date.now())) {
+  return jakartaDateFormat.format(now);
 }
 
 function getPriorityStatus(queue) {
@@ -20,8 +20,8 @@ function getPriorityStatus(queue) {
 }
 
 module.exports = {
-  ACCOUNT_QUEUE_LIMIT,
+  DAILY_REQUEST_LIMIT,
   DAILY_PRIORITY_CREDIT_LIMIT,
-  getPriorityDay,
+  getJakartaDay,
   getPriorityStatus
 };

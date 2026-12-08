@@ -98,7 +98,7 @@ async function testServer(t) {
   return { api, start, stop, setClock, sql };
 }
 
-test('accounts keep separate queue space and daily priority credits', async (t) => {
+test('accounts keep separate daily request and priority allowances', async (t) => {
   const { api, stop, start, setClock, sql } = await testServer(t);
   const register = (username, division, name = username) =>
     api('/auth/register', { body: { name, division, username, password } });
@@ -130,6 +130,15 @@ test('accounts keep separate queue space and daily priority credits', async (t) 
   const d = (await register('desi', 'operator')).data.token;
   const admin = (await superLogin()).data.token;
 
+  await sql(`CREATE TRIGGER fail_credit BEFORE INSERT ON MemberPriorityCredits
+    WHEN NEW.username = 'rina.office' BEGIN SELECT RAISE(ABORT, 'test credit rollback'); END;`);
+  assert.equal((await add(a, ...fixtures[0], true)).status, 500);
+  const rolledBack = await queue(a);
+  assert.equal(rolledBack.queueLength, 0);
+  assert.deepEqual(rolledBack.accountQuota, { remaining: 5, limit: 5 });
+  assert.equal(rolledBack.priorityCredit.remaining, 3);
+  await sql('DROP TRIGGER fail_credit;');
+
   const firstThree = await Promise.all(fixtures.slice(0, 3).map((song) => add(a, ...song, true)));
   assert.deepEqual(firstThree.map(({ status }) => status), [200, 200, 200]);
   assert.equal((await queue(a)).priorityCredit.remaining, 0);
@@ -156,8 +165,8 @@ test('accounts keep separate queue space and daily priority credits', async (t) 
 
   const pending = await add(b, ...fixtures[6]);
   assert.equal(pending.status, 200);
-  assert.deepEqual((await queue(a)).accountQuota, { queueCount: 3, queueLimit: 5 });
-  assert.deepEqual((await queue(b)).accountQuota, { queueCount: 2, queueLimit: 5 });
+  assert.deepEqual((await queue(a)).accountQuota, { remaining: 2, limit: 5 });
+  assert.deepEqual((await queue(b)).accountQuota, { remaining: 3, limit: 5 });
   const id = pending.data.request.id;
   assert.equal((await promote(a, id)).data.error.code, 'REQUEST_OWNER_REQUIRED');
   assert.equal((await promote(b, id)).data.error.code, 'GLOBAL_PRIORITY_LIMIT_REACHED');
@@ -168,7 +177,7 @@ test('accounts keep separate queue space and daily priority credits', async (t) 
   assert.equal((await remove(a, firstId)).status, 200);
   const updatedQueue = await queue(a);
   assert.equal(updatedQueue.queue.some((request) => request.id === firstId), false);
-  assert.equal(updatedQueue.accountQuota.queueCount, 2);
+  assert.equal(updatedQueue.accountQuota.remaining, 2);
   assert.equal(updatedQueue.priorityCount, 4);
   assert.equal(updatedQueue.priorityCredit.remaining, 0);
   await sql(`CREATE TRIGGER fail_credit BEFORE INSERT ON MemberPriorityCredits
@@ -205,16 +214,19 @@ test('accounts keep separate queue space and daily priority credits', async (t) 
   const aAfterRestart = (await login('rina.office')).data.token;
   const restoredQueue = await queue(aAfterRestart);
   assert.equal(restoredQueue.priorityCredit.remaining, 0);
+  assert.equal(restoredQueue.accountQuota.remaining, 2);
   assert.equal(restoredQueue.queue.some((request) => request.id === firstId), false);
   assert.equal((await queue((await login('budi')).data.token)).priorityCredit.remaining, 1);
   await setClock(afterMidnight);
   assert.equal((await queue(aAfterRestart)).priorityCredit.remaining, 3);
+  assert.equal((await queue(aAfterRestart)).accountQuota.remaining, 5);
   assert.equal((await add(aAfterRestart, ...fixtures[7], true)).status, 200);
   assert.equal((await queue(aAfterRestart)).priorityCredit.remaining, 2);
+  assert.equal((await queue(aAfterRestart)).accountQuota.remaining, 4);
 });
 
-test('two QC accounts can each queue five songs', async (t) => {
-  const { api } = await testServer(t);
+test('each QC account can submit five songs a day even with an overnight backlog', async (t) => {
+  const { api, setClock } = await testServer(t);
   const register = async (username) => (await api('/auth/register', {
     body: { name: username, division: 'QC', username, password }
   })).data.token;
@@ -233,21 +245,31 @@ test('two QC accounts can each queue five songs', async (t) => {
   const lastSlot = await Promise.all(songs.slice(4, 6).map((song) => add(a, song)));
   assert.deepEqual(lastSlot.map(({ status }) => status).sort(), [200, 429]);
   const deniedIndex = lastSlot.findIndex(({ status }) => status === 429);
-  assert.equal(lastSlot[deniedIndex].data.error.code, 'ACCOUNT_QUEUE_LIMIT_REACHED');
+  assert.equal(lastSlot[deniedIndex].data.error.code, 'DAILY_REQUEST_LIMIT_REACHED');
 
-  assert.deepEqual((await queue(b)).accountQuota, { queueCount: 0, queueLimit: 5 });
+  assert.deepEqual((await queue(b)).accountQuota, { remaining: 5, limit: 5 });
   const secondAccount = await Promise.all(songs.slice(6, 11).map((song) => add(b, song)));
   assert.ok(secondAccount.every(({ status }) => status === 200));
-  assert.deepEqual((await queue(a)).accountQuota, { queueCount: 5, queueLimit: 5 });
-  assert.deepEqual((await queue(b)).accountQuota, { queueCount: 5, queueLimit: 5 });
+  assert.deepEqual((await queue(a)).accountQuota, { remaining: 0, limit: 5 });
+  assert.deepEqual((await queue(b)).accountQuota, { remaining: 0, limit: 5 });
   assert.equal((await queue()).queueLength, 10);
-  assert.equal((await add(b, songs[11])).data.error.code, 'ACCOUNT_QUEUE_LIMIT_REACHED');
+  assert.equal((await add(b, songs[11])).data.error.code, 'DAILY_REQUEST_LIMIT_REACHED');
 
   const { id } = firstFour[0].data.request;
   assert.equal((await api(`/remove-request/${id}`, { token: a, method: 'DELETE' })).status, 200);
-  assert.equal((await queue(a)).accountQuota.queueCount, 4);
-  assert.equal((await queue(b)).accountQuota.queueCount, 5);
+  assert.equal((await queue(a)).accountQuota.remaining, 0);
+  assert.equal((await add(a, songs[4 + deniedIndex])).data.error.code, 'DAILY_REQUEST_LIMIT_REACHED');
+  assert.equal((await api('/get-request', { bridge: true })).status, 200);
+  assert.equal((await queue(a)).accountQuota.remaining, 0);
+
+  await setClock(afterMidnight);
+  assert.equal((await queue(a)).accountQuota.remaining, 5);
+  assert.equal((await queue(b)).accountQuota.remaining, 5);
   assert.equal((await add(a, songs[4 + deniedIndex])).status, 200);
+  assert.equal((await add(b, songs[11])).status, 200);
+  const nextDayQueue = await queue(b);
+  assert.equal(nextDayQueue.queue.filter((request) => request.isOwnRequest).length, 6);
+  assert.equal(nextDayQueue.accountQuota.remaining, 4);
 });
 
 test('the queue accepts the 200th song and blocks the 201st', async (t) => {
@@ -375,16 +397,17 @@ test('Leader accounts and request snapshots share one division after migration',
   await stop();
 
   await sql(`
+    DROP TABLE MemberRequestUsages;
     UPDATE Members SET division = 'leadear' WHERE username = 'rina.leader';
     UPDATE Requests SET requester = json_set(requester, '$.division', 'leadear');
     INSERT INTO AppStates (key, activeRequest, requestLockUntil, createdAt, updatedAt)
-    SELECT 'state', json_object('id', 'legacy-active', 'requester', json(requester)),
+    SELECT 'state', json_object('id', 'legacy-active', 'time', time, 'requester', json(requester)),
       ${beforeMidnight + 180000}, createdAt, updatedAt FROM Requests WHERE true
     ON CONFLICT(key) DO UPDATE SET activeRequest = excluded.activeRequest,
       requestLockUntil = excluded.requestLockUntil;
     INSERT INTO Histories (id, song, request, timestamp, duration, createdAt, updatedAt)
     SELECT 'legacy-history', json_object('title', title, 'artist', artist),
-      json_object('id', 'legacy-played', 'requester', json(requester)),
+      json_object('id', 'legacy-played', 'time', time, 'requester', json(requester)),
       time, 180000, createdAt, updatedAt FROM Requests;
   `);
   await start();
@@ -394,9 +417,9 @@ test('Leader accounts and request snapshots share one division after migration',
   const newAccount = await register('budi.leader', 'leader');
   assert.equal(newAccount.status, 201);
   const { data: queue } = await api('/queue-info', { token: newAccount.data.token });
-  assert.deepEqual(queue.accountQuota, { queueCount: 0, queueLimit: 5 });
+  assert.deepEqual(queue.accountQuota, { remaining: 5, limit: 5 });
   const ownQueue = await api('/queue-info', { token: login.data.token });
-  assert.deepEqual(ownQueue.data.accountQuota, { queueCount: 1, queueLimit: 5 });
+  assert.deepEqual(ownQueue.data.accountQuota, { remaining: 2, limit: 5 });
   assert.equal(queue.queue[0].requester.division, 'leader');
   const { data: admin } = await api('/admin/login', { body: { password } });
   const { data: status } = await api('/status', { token: admin.token });

@@ -7,9 +7,9 @@ const crypto = require('crypto');
 const { Sequelize, DataTypes, UniqueConstraintError } = require('sequelize');
 const { normalizeSongWithGemini, DEFAULT_MODEL: DEFAULT_GEMINI_MODEL } = require('./gemini-song-normalizer');
 const {
-  ACCOUNT_QUEUE_LIMIT,
+  DAILY_REQUEST_LIMIT,
   DAILY_PRIORITY_CREDIT_LIMIT,
-  getPriorityDay,
+  getJakartaDay,
   getPriorityStatus
 } = require('./priority-policy');
 const {
@@ -65,6 +65,7 @@ const GEMINI_MODEL = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
 const GEMINI_TIMEOUT_MS = Number.parseInt(process.env.GEMINI_TIMEOUT_MS || '15000', 10);
 const sessions = new Map();
 const memberAuthTails = new Map();
+const memberRequestUsage = new Map();
 const memberPriorityUsage = new Map();
 let queueMutationTail = Promise.resolve();
 let lastUpdateSignature = null;
@@ -137,6 +138,12 @@ const Member = sequelize.define('Member', {
 });
 
 const MemberPriorityCredit = sequelize.define('MemberPriorityCredit', {
+  username: { type: DataTypes.STRING, primaryKey: true },
+  day: { type: DataTypes.STRING, allowNull: false },
+  used: { type: DataTypes.INTEGER, allowNull: false }
+});
+
+const MemberRequestUsage = sequelize.define('MemberRequestUsage', {
   username: { type: DataTypes.STRING, primaryKey: true },
   day: { type: DataTypes.STRING, allowNull: false },
   used: { type: DataTypes.INTEGER, allowNull: false }
@@ -1055,23 +1062,12 @@ function serializeQueueMutation(handler) {
   return (req, res) => withQueueMutation(() => handler(req, res));
 }
 
-function getAccountQuota(session) {
-  return {
-    queueCount: state.requestQueue.filter((request) => isRequestOwner(request, session)).length,
-    queueLimit: ACCOUNT_QUEUE_LIMIT
-  };
+function getDailyAllowance(usage, day, limit) {
+  const used = usage?.day === day ? usage.used : 0;
+  return { remaining: Math.max(0, limit - used), limit };
 }
 
-function getPriorityCredit(username, day = getPriorityDay()) {
-  const usage = memberPriorityUsage.get(username);
-  const creditsUsed = usage?.day === day ? usage.used : 0;
-  return {
-    remaining: DAILY_PRIORITY_CREDIT_LIMIT - creditsUsed,
-    limit: DAILY_PRIORITY_CREDIT_LIMIT
-  };
-}
-
-function checkPriority(session) {
+function checkPriority(session, day = getJakartaDay()) {
   if (session.role === 'super') return {};
 
   const { allowed, priorityCount, limit } = getPriorityStatus(state.requestQueue);
@@ -1088,8 +1084,7 @@ function checkPriority(session) {
 
   const username = session.account?.username;
   if (!username) return {};
-  const day = getPriorityDay();
-  const { remaining } = getPriorityCredit(username, day);
+  const { remaining } = getDailyAllowance(memberPriorityUsage.get(username), day, DAILY_PRIORITY_CREDIT_LIMIT);
   if (remaining <= 0) {
     return {
       success: false,
@@ -1232,14 +1227,14 @@ function addOfficialToTitle(query) {
 }
 
 // Fungsi untuk membuat objek request baru
-function createRequestObject(query, ip, userAgent, isPriority = false, addedByAdmin = false, originalQuery = query, songFields = null) {
+function createRequestObject(query, ip, userAgent, isPriority = false, addedByAdmin = false, originalQuery = query, songFields = null, time = Date.now()) {
   const queryWithOfficial = addOfficialToTitle(query);
   const parsed = parseSongQuery(queryWithOfficial);
   const fairRandom = songFields?.fairRandom || DEFAULT_FAIR_RANDOM_PROFILE;
   return {
     id: generateId(),
     query: queryWithOfficial,
-    time: Date.now(),
+    time,
     status: 'pending',
     addedBy: ip || DEFAULT_UNKNOWN,
     title: songFields?.title || parsed.title || queryWithOfficial,
@@ -1320,13 +1315,17 @@ async function addRequestToQueue(query, { ip, userAgent, position, isPriority, s
       return { success: false, error: `Antrian penuh (maksimal ${QUEUE_LIMIT} lagu).`, queueLimit: QUEUE_LIMIT };
     }
 
-    if (session.account && getAccountQuota(session).queueCount >= ACCOUNT_QUEUE_LIMIT) {
+    const acceptedAt = Date.now();
+    const day = getJakartaDay(new Date(acceptedAt));
+    const username = session.account?.username;
+    const quota = username ? getDailyAllowance(memberRequestUsage.get(username), day, DAILY_REQUEST_LIMIT) : null;
+    if (quota?.remaining === 0) {
       return {
         success: false,
         status: 429,
-        code: 'ACCOUNT_QUEUE_LIMIT_REACHED',
-        error: `Maksimal ${ACCOUNT_QUEUE_LIMIT} lagu per akun dalam antrean.`,
-        limit: ACCOUNT_QUEUE_LIMIT
+        code: 'DAILY_REQUEST_LIMIT_REACHED',
+        error: `Jatah ${DAILY_REQUEST_LIMIT} lagu hari ini habis. Terisi kembali pukul 00.00 WIB.`,
+        limit: DAILY_REQUEST_LIMIT
       };
     }
 
@@ -1344,7 +1343,7 @@ async function addRequestToQueue(query, { ip, userAgent, position, isPriority, s
     }
 
     // Cek riwayat 10 menit terakhir
-    const tenMinutesAgo = Date.now() - (10 * 60 * 1000);
+    const tenMinutesAgo = acceptedAt - (10 * 60 * 1000);
     const recentDuplicate = state.history.some((item) => {
       if (!item.request || item.timestamp <= tenMinutesAgo) return false;
       return isLikelySameSongQuery(item.request.query || '', queryWithOfficial);
@@ -1368,7 +1367,7 @@ async function addRequestToQueue(query, { ip, userAgent, position, isPriority, s
       };
     }
 
-    const priority = isPriority ? checkPriority(session) : {};
+    const priority = isPriority ? checkPriority(session, day) : {};
     if (priority.error) return priority;
 
     const newRequest = createRequestObject(
@@ -1382,7 +1381,8 @@ async function addRequestToQueue(query, { ip, userAgent, position, isPriority, s
         title: parsedQuery.title,
         artist: parsedQuery.artist,
         fairRandom: geminiResult.fairRandom
-      }
+      },
+      acceptedAt
     );
     newRequest.requester = session.account || {
       name: session.role === 'super' ? 'Super Admin' : 'Admin'
@@ -1393,7 +1393,8 @@ async function addRequestToQueue(query, { ip, userAgent, position, isPriority, s
       : isPriority ? nextQueue.findLastIndex((request) => request.isPriority) + 1
       : nextQueue.length;
     nextQueue.splice(insertIndex, 0, newRequest);
-    await saveRequests(nextQueue, { priorityCredit: priority.credit });
+    const requestUsage = quota ? { username, day, used: quota.limit - quota.remaining + 1 } : null;
+    await saveRequests(nextQueue, { requestUsage, priorityCredit: priority.credit });
     const queuePosition = insertIndex + 1;
 
     const currentRemainingSeconds = Math.ceil(getLockRemainingMs() / 1000);
@@ -1463,6 +1464,29 @@ async function handleSongRequestEnqueue(req, res, options = {}) {
   });
 }
 
+async function loadMemberRequestUsage() {
+  const day = getJakartaDay();
+  const saved = await MemberRequestUsage.findAll({ raw: true, where: { day } });
+  for (const usage of saved) memberRequestUsage.set(usage.username, usage);
+
+  // Seed accounts that have requests from today and no stored counter yet.
+  const snapshots = [state.activeRequest, ...state.requestQueue, ...state.history.map((item) => item.request)];
+  const counts = new Map();
+  const seen = new Set();
+  for (const request of snapshots) {
+    const username = request?.requester?.username;
+    if (!username || memberRequestUsage.has(username) || !request.id || seen.has(request.id)) continue;
+    if (!Number.isFinite(request.time) || getJakartaDay(new Date(request.time)) !== day) continue;
+    seen.add(request.id);
+    counts.set(username, (counts.get(username) || 0) + 1);
+  }
+
+  if (counts.size === 0) return;
+  const seeded = Array.from(counts, ([username, used]) => ({ username, day, used }));
+  await MemberRequestUsage.bulkCreate(seeded, { updateOnDuplicate: ['day', 'used', 'updatedAt'] });
+  for (const usage of seeded) memberRequestUsage.set(usage.username, usage);
+}
+
 // Database
 async function loadData() {
   try {
@@ -1470,7 +1494,7 @@ async function loadData() {
     await ensureRequestColumns();
     await migrateLeaderDivision();
     await seedEnvSuperAdminCredential();
-    const credits = await MemberPriorityCredit.findAll({ raw: true, where: { day: getPriorityDay() } });
+    const credits = await MemberPriorityCredit.findAll({ raw: true, where: { day: getJakartaDay() } });
     for (const { username, day, used } of credits) {
       memberPriorityUsage.set(username, { day, used });
     }
@@ -1519,6 +1543,7 @@ async function loadData() {
       timestamp: h.timestamp,
       duration: h.duration
     }));
+    await loadMemberRequestUsage();
 
     // Jadwalkan ulang auto-unlock atau selesaikan request yang kedaluwarsa saat server mati.
     if (state.requestLockUntil > Date.now()) {
@@ -1664,7 +1689,7 @@ async function persistAppStateNow() {
   lastPersistedAppStateSignature = appStateSignature;
 }
 
-async function saveRequests(queue, { priorityCredit, appStatePayload } = {}) {
+async function saveRequests(queue, { requestUsage, priorityCredit, appStatePayload } = {}) {
   const startedAt = Date.now();
   const queueSignature = getQueueSignature(queue);
   if (queueSignature === lastPersistedQueueSignature) {
@@ -1704,6 +1729,9 @@ async function saveRequests(queue, { priorityCredit, appStatePayload } = {}) {
         await Request.bulkCreate(requestsToInsert, { transaction });
       }
 
+      if (requestUsage) {
+        await MemberRequestUsage.upsert(requestUsage, { transaction });
+      }
       if (priorityCredit) {
         await MemberPriorityCredit.upsert(priorityCredit, { transaction });
       }
@@ -1715,6 +1743,7 @@ async function saveRequests(queue, { priorityCredit, appStatePayload } = {}) {
   }
 
   state.requestQueue = queue;
+  if (requestUsage) memberRequestUsage.set(requestUsage.username, requestUsage);
   if (priorityCredit) memberPriorityUsage.set(priorityCredit.username, priorityCredit);
 
   persistenceMetrics.requests.executed++;
@@ -2525,7 +2554,8 @@ app.get('/queue-info', (req, res) => {
   const remainingSeconds = isLocked ? Math.ceil(lockRemaining / 1000) : 0;
   const queueWithEstimate = buildQueueWithEstimatedWait(remainingSeconds);
   const viewer = getViewer(req);
-  const account = viewer?.account;
+  const username = viewer?.account?.username;
+  const day = username ? getJakartaDay(new Date(now)) : null;
   const { priorityCount, limit: priorityLimit } = getPriorityStatus(state.requestQueue);
   const totalQueuedDurationMs = queueWithEstimate.reduce((sum, item) => sum + (item.estimatedDurationMs || 0), 0);
   const totalQueueMinutes = Math.round(((remainingSeconds * 1000) + totalQueuedDurationMs) / 6000) / 10;
@@ -2542,8 +2572,8 @@ app.get('/queue-info', (req, res) => {
     randomQueueEnabled: state.randomQueueEnabled,
     priorityCount,
     priorityLimit,
-    accountQuota: account ? getAccountQuota(viewer) : null,
-    priorityCredit: account ? getPriorityCredit(account.username) : null,
+    accountQuota: username ? getDailyAllowance(memberRequestUsage.get(username), day, DAILY_REQUEST_LIMIT) : null,
+    priorityCredit: username ? getDailyAllowance(memberPriorityUsage.get(username), day, DAILY_PRIORITY_CREDIT_LIMIT) : null,
     randomQueue: getRandomQueueMeta(),
     totalQueueTime: totalQueueMinutes,
     ...queueMeta
