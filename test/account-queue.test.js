@@ -98,6 +98,44 @@ async function testServer(t) {
   return { api, start, stop, setClock, sql };
 }
 
+test('each member account can have only one song waiting in the shared queue', async (t) => {
+  const { api } = await testServer(t);
+  const register = async (username) => (await api('/auth/register', {
+    body: { name: 'Rina', division: 'QC', username, password }
+  })).data.token;
+  const add = (token, title, artist, isPriority = false) =>
+    api('/request-song', { token, body: { title, artist, isPriority } });
+  const firstSession = await register('rina.qc');
+  const secondSession = (await api('/auth/login', {
+    body: { username: 'rina.qc', password }
+  })).data.token;
+  const otherAccount = await register('rina.2');
+
+  const attempts = await Promise.all([
+    add(firstSession, 'Yellow', 'Coldplay'),
+    add(secondSession, 'Hampa', 'Ari Lasso')
+  ]);
+  assert.deepEqual(attempts.map(({ status }) => status).sort(), [200, 409]);
+  const admitted = attempts.find(({ status }) => status === 200);
+  const rejected = attempts.find(({ status }) => status === 409);
+  assert.equal(rejected.data.error.code, 'ACCOUNT_QUEUE_SLOT_OCCUPIED');
+  const priorityAttempt = await add(secondSession, 'Bad Guy', 'Billie Eilish', true);
+  assert.equal(priorityAttempt.data.error.code, 'ACCOUNT_QUEUE_SLOT_OCCUPIED');
+  const { data } = await api('/queue-info', { token: firstSession });
+  assert.equal(data.queueLength, 1);
+  assert.equal(data.accountQuota.remaining, 4);
+  assert.equal(data.priorityCredit.remaining, 3);
+
+  const playing = await api('/get-request', { bridge: true });
+  assert.equal(playing.data.id, admitted.data.request.id);
+  assert.equal((await add(secondSession, 'Bad Guy', 'Billie Eilish', true)).status, 200);
+  assert.equal((await add(otherAccount, 'Toxic', 'Britney Spears')).status, 200);
+  const { data: queue } = await api('/queue-info', { token: firstSession });
+  assert.equal(queue.currentRequest.id, admitted.data.request.id);
+  assert.equal(queue.queueLength, 2);
+  assert.equal(queue.queue.filter((request) => request.isOwnRequest).length, 1);
+});
+
 test('accounts keep separate daily request and priority allowances', async (t) => {
   const { api, stop, start, setClock, sql } = await testServer(t);
   const register = (username, division, name = username) =>
@@ -112,7 +150,8 @@ test('accounts keep separate daily request and priority allowances', async (t) =
   const fixtures = [
     ['Yellow', 'Coldplay'], ['Bad Guy', 'Billie Eilish'], ['Hati-Hati di Jalan', 'Tulus'],
     ['Hampa', 'Ari Lasso'], ['No Surprises', 'Radiohead'], ['Toxic', 'Britney Spears'],
-    ['Cinta Ini Membunuhku', 'DMasiv'], ['Bento', 'Iwan Fals'], ['Pupus', 'Dewa 19']
+    ['Cinta Ini Membunuhku', 'DMasiv'], ['Bento', 'Iwan Fals'], ['Pupus', 'Dewa 19'],
+    ['September', 'Earth Wind and Fire'], ['Bird Set Free', 'Sia']
   ];
 
   const firstRegistration = await register('Rina.Office', 'office', 'Rina');
@@ -128,6 +167,8 @@ test('accounts keep separate daily request and priority allowances', async (t) =
   const b = (await register('budi', 'office', 'Budi')).data.token;
   const c = (await register('citra', 'QC')).data.token;
   const d = (await register('desi', 'operator')).data.token;
+  const e = (await register('eka', 'QC')).data.token;
+  const f = (await register('farah', 'office')).data.token;
   const admin = (await superLogin()).data.token;
 
   await sql(`CREATE TRIGGER fail_credit BEFORE INSERT ON MemberPriorityCredits
@@ -139,18 +180,26 @@ test('accounts keep separate daily request and priority allowances', async (t) =
   assert.equal(rolledBack.priorityCredit.remaining, 3);
   await sql('DROP TRIGGER fail_credit;');
 
-  const firstThree = await Promise.all(fixtures.slice(0, 3).map((song) => add(a, ...song, true)));
-  assert.deepEqual(firstThree.map(({ status }) => status), [200, 200, 200]);
+  for (const song of fixtures.slice(0, 2)) {
+    const added = await add(a, ...song, true);
+    assert.equal(added.status, 200);
+    assert.equal((await remove(a, added.data.request.id)).status, 200);
+  }
+  const thirdPriority = await add(a, ...fixtures[2], true);
+  assert.equal(thirdPriority.status, 200);
   assert.equal((await queue(a)).priorityCredit.remaining, 0);
   assert.equal((await queue(b)).priorityCredit.remaining, 3);
-  assert.equal((await add(a, ...fixtures[3], true)).data.error.code, 'PRIORITY_CREDIT_EXHAUSTED');
-  assert.equal((await add(b, ...fixtures[3], true)).status, 200);
+  const bPriority = await add(b, ...fixtures[3], true);
+  assert.equal(bPriority.status, 200);
+  assert.equal((await add(e, ...fixtures[9], true)).status, 200);
+  assert.equal((await add(f, ...fixtures[10], true)).status, 200);
 
   const competing = await Promise.all([add(c, ...fixtures[4], true), add(d, ...fixtures[5], true)]);
   assert.deepEqual(competing.map(({ status }) => status).sort(), [200, 409]);
   const failedIndex = competing.findIndex(({ status }) => status === 409);
+  const waitingForPriority = failedIndex === 0 ? c : d;
   assert.equal(competing[failedIndex].data.error.code, 'GLOBAL_PRIORITY_LIMIT_REACHED');
-  assert.equal((await queue(failedIndex === 0 ? c : d)).priorityCredit.remaining, 3);
+  assert.equal((await queue(waitingForPriority)).priorityCredit.remaining, 3);
   const sixthPriority = await api('/admin/request-first', {
     token: admin, body: { title: fixtures[8][0], artist: fixtures[8][1] }
   });
@@ -158,11 +207,13 @@ test('accounts keep separate daily request and priority allowances', async (t) =
   const adminPending = await add(admin, ...fixtures[7]);
   assert.equal((await promote(admin, adminPending.data.request.id)).status, 200);
   assert.equal((await queue(admin)).priorityCount, 7);
-  assert.equal((await add(failedIndex === 0 ? c : d, ...fixtures[failedIndex + 4], true)).data.error.code,
+  assert.equal((await add(waitingForPriority, ...fixtures[failedIndex + 4], true)).data.error.code,
     'GLOBAL_PRIORITY_LIMIT_REACHED');
   assert.equal((await remove(admin, sixthPriority.data.request.id)).status, 200);
   assert.equal((await remove(admin, adminPending.data.request.id)).status, 200);
 
+  assert.equal((await remove(b, bPriority.data.request.id)).status, 200);
+  assert.equal((await add(waitingForPriority, ...fixtures[failedIndex + 4], true)).status, 200);
   const pending = await add(b, ...fixtures[6]);
   assert.equal(pending.status, 200);
   assert.deepEqual((await queue(a)).accountQuota, { remaining: 2, limit: 5 });
@@ -173,13 +224,14 @@ test('accounts keep separate daily request and priority allowances', async (t) =
   assert.equal((await remove(a, id)).data.error.code, 'REQUEST_OWNER_REQUIRED');
   assert.equal((await remove(null, id)).status, 401);
 
-  const firstId = firstThree[0].data.request.id;
-  assert.equal((await remove(a, firstId)).status, 200);
+  const removedId = thirdPriority.data.request.id;
+  assert.equal((await remove(a, removedId)).status, 200);
   const updatedQueue = await queue(a);
-  assert.equal(updatedQueue.queue.some((request) => request.id === firstId), false);
+  assert.equal(updatedQueue.queue.some((request) => request.id === removedId), false);
   assert.equal(updatedQueue.accountQuota.remaining, 2);
   assert.equal(updatedQueue.priorityCount, 4);
   assert.equal(updatedQueue.priorityCredit.remaining, 0);
+  assert.equal((await add(a, ...fixtures[7], true)).data.error.code, 'PRIORITY_CREDIT_EXHAUSTED');
   await sql(`CREATE TRIGGER fail_credit BEFORE INSERT ON MemberPriorityCredits
     WHEN NEW.username = 'budi' BEGIN SELECT RAISE(ABORT, 'test credit rollback'); END;`);
   assert.equal((await promote(b, id)).status, 500);
@@ -205,9 +257,9 @@ test('accounts keep separate daily request and priority allowances', async (t) =
 
   const playing = await api('/get-request', { bridge: true });
   assert.equal(playing.status, 200);
-  assert.equal((await queue(a)).currentRequest.isOwnRequest, true);
-  assert.equal((await remove(a, playing.data.id)).status, 404);
-  assert.equal((await queue(a)).currentRequest.id, playing.data.id);
+  assert.equal((await queue(e)).currentRequest.isOwnRequest, true);
+  assert.equal((await remove(e, playing.data.id)).status, 404);
+  assert.equal((await queue(e)).currentRequest.id, playing.data.id);
   assert.equal((await queue(a)).priorityCount, 4);
   await stop();
   await start();
@@ -215,7 +267,7 @@ test('accounts keep separate daily request and priority allowances', async (t) =
   const restoredQueue = await queue(aAfterRestart);
   assert.equal(restoredQueue.priorityCredit.remaining, 0);
   assert.equal(restoredQueue.accountQuota.remaining, 2);
-  assert.equal(restoredQueue.queue.some((request) => request.id === firstId), false);
+  assert.equal(restoredQueue.queue.some((request) => request.id === removedId), false);
   assert.equal((await queue((await login('budi')).data.token)).priorityCredit.remaining, 1);
   await setClock(afterMidnight);
   assert.equal((await queue(aAfterRestart)).priorityCredit.remaining, 3);
@@ -225,12 +277,13 @@ test('accounts keep separate daily request and priority allowances', async (t) =
   assert.equal((await queue(aAfterRestart)).accountQuota.remaining, 4);
 });
 
-test('each QC account can submit five songs a day even with an overnight backlog', async (t) => {
+test('each QC account can submit five songs a day with one waiting at a time', async (t) => {
   const { api, setClock } = await testServer(t);
   const register = async (username) => (await api('/auth/register', {
     body: { name: username, division: 'QC', username, password }
   })).data.token;
   const add = (token, [title, artist]) => api('/request-song', { token, body: { title, artist } });
+  const remove = (token, id) => api(`/remove-request/${id}`, { token, method: 'DELETE' });
   const queue = async (token) => (await api('/queue-info', { token })).data;
   const a = await register('rina.qc');
   const b = await register('budi.qc');
@@ -240,35 +293,36 @@ test('each QC account can submit five songs a day even with an overnight backlog
     ['Bento', 'Iwan Fals'], ['Pupus', 'Dewa 19'], ['Sial', 'Mahalini'],
     ['Dynamite', 'BTS'], ['September', 'Earth Wind and Fire'], ['Bird Set Free', 'Sia']
   ];
-  const firstFour = await Promise.all(songs.slice(0, 4).map((song) => add(a, song)));
-  assert.ok(firstFour.every(({ status }) => status === 200));
-  const lastSlot = await Promise.all(songs.slice(4, 6).map((song) => add(a, song)));
-  assert.deepEqual(lastSlot.map(({ status }) => status).sort(), [200, 429]);
-  const deniedIndex = lastSlot.findIndex(({ status }) => status === 429);
-  assert.equal(lastSlot[deniedIndex].data.error.code, 'DAILY_REQUEST_LIMIT_REACHED');
-
-  assert.deepEqual((await queue(b)).accountQuota, { remaining: 5, limit: 5 });
-  const secondAccount = await Promise.all(songs.slice(6, 11).map((song) => add(b, song)));
-  assert.ok(secondAccount.every(({ status }) => status === 200));
+  for (const [token, startIndex] of [[a, 0], [b, 6]]) {
+    assert.deepEqual((await queue(token)).accountQuota, { remaining: 5, limit: 5 });
+    for (const song of songs.slice(startIndex, startIndex + 4)) {
+      const added = await add(token, song);
+      assert.equal(added.status, 200);
+      assert.equal((await remove(token, added.data.request.id)).status, 200);
+    }
+  }
+  const aFifth = await add(a, songs[4]);
+  const bFifth = await add(b, songs[10]);
+  assert.equal(aFifth.status, 200);
+  assert.equal(bFifth.status, 200);
   assert.deepEqual((await queue(a)).accountQuota, { remaining: 0, limit: 5 });
   assert.deepEqual((await queue(b)).accountQuota, { remaining: 0, limit: 5 });
-  assert.equal((await queue()).queueLength, 10);
+  assert.equal((await queue()).queueLength, 2);
   assert.equal((await add(b, songs[11])).data.error.code, 'DAILY_REQUEST_LIMIT_REACHED');
 
-  const { id } = firstFour[0].data.request;
-  assert.equal((await api(`/remove-request/${id}`, { token: a, method: 'DELETE' })).status, 200);
+  assert.equal((await remove(a, aFifth.data.request.id)).status, 200);
   assert.equal((await queue(a)).accountQuota.remaining, 0);
-  assert.equal((await add(a, songs[4 + deniedIndex])).data.error.code, 'DAILY_REQUEST_LIMIT_REACHED');
-  assert.equal((await api('/get-request', { bridge: true })).status, 200);
-  assert.equal((await queue(a)).accountQuota.remaining, 0);
+  assert.equal((await add(a, songs[5])).data.error.code, 'DAILY_REQUEST_LIMIT_REACHED');
 
   await setClock(afterMidnight);
   assert.equal((await queue(a)).accountQuota.remaining, 5);
   assert.equal((await queue(b)).accountQuota.remaining, 5);
-  assert.equal((await add(a, songs[4 + deniedIndex])).status, 200);
+  assert.equal((await add(a, songs[5])).status, 200);
+  assert.equal((await add(b, songs[11])).data.error.code, 'ACCOUNT_QUEUE_SLOT_OCCUPIED');
+  assert.equal((await remove(b, bFifth.data.request.id)).status, 200);
   assert.equal((await add(b, songs[11])).status, 200);
   const nextDayQueue = await queue(b);
-  assert.equal(nextDayQueue.queue.filter((request) => request.isOwnRequest).length, 6);
+  assert.equal(nextDayQueue.queue.filter((request) => request.isOwnRequest).length, 1);
   assert.equal(nextDayQueue.accountQuota.remaining, 4);
 });
 

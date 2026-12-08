@@ -1328,6 +1328,14 @@ async function addRequestToQueue(query, { ip, userAgent, position, isPriority, s
         limit: DAILY_REQUEST_LIMIT
       };
     }
+    if (username && state.requestQueue.some((request) => isRequestOwner(request, session))) {
+      return {
+        success: false,
+        status: 409,
+        code: 'ACCOUNT_QUEUE_SLOT_OCCUPIED',
+        error: 'Lagu Anda masih antre. Tunggu sampai lagu itu mulai diputar atau hapus dari antrean.'
+      };
+    }
 
     // Cek duplikat di antrian
     const isDuplicate = state.requestQueue.some((req) => isLikelySameSongQuery(req.query, queryWithOfficial));
