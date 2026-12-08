@@ -37,6 +37,7 @@
                 priorityLimit: 5,
                 accountQuota: null,
                 priorityCredit: null,
+                requestSchedule: null,
                 geminiNormalizationEnabled: false,
                 showAddRequestModal: false,
                 newRequest: {
@@ -83,6 +84,10 @@
                 passwordAccountsError: '',
                 isLoadingManagedAccounts: false,
                 isSavingManagedPassword: false,
+                showRequestScheduleModal: false,
+                requestScheduleForm: { enabled: false, startTime: '', endTime: '' },
+                requestScheduleError: '',
+                isSavingRequestSchedule: false,
                 
                 // Toast
                 toast: {
@@ -178,6 +183,7 @@
                     }));
                     this.activeRequest = null;
                     this.showAddRequestModal = false;
+                    this.showRequestScheduleModal = false;
                     this.resetPasswordManagementForm();
 
                     localStorage.removeItem('adminToken');
@@ -255,6 +261,8 @@
                     if (this.shouldClearSessionOnError(apiResult?.data)) {
                         this.clearAdminSession(true);
                     }
+                    const requestSchedule = apiResult?.data?.error?.meta?.requestSchedule;
+                    if (requestSchedule) this.requestSchedule = requestSchedule;
                     this.showToast(this.getRequestFailureMessage(apiResult, fallback), 'error');
                 },
 
@@ -283,6 +291,7 @@
                     if (!this.hasLoadedData) this.isDataLoading = true;
                     try {
                         const token = this.adminToken;
+                        const currentSchedule = this.requestSchedule;
                         const headers = this.getAdminHeaders();
                         
                         const [statusResult, queueResult] = await Promise.all([
@@ -320,6 +329,9 @@
                             this.priorityLimit = queueData.priorityLimit ?? 5;
                             this.accountQuota = queueData.accountQuota || null;
                             this.priorityCredit = queueData.priorityCredit || null;
+                            if (this.requestSchedule === currentSchedule && queueData.requestSchedule) {
+                                this.requestSchedule = queueData.requestSchedule;
+                            }
                             if (this.priorityUnavailable) this.priorityRequest = false;
                             this.queueLimit = queueData.queueLimit || 200;
                             this.randomQueueEnabled = Boolean(queueData.randomQueueEnabled);
@@ -347,6 +359,26 @@
 
                 get requestQuotaExhausted() {
                     return this.accountQuota?.remaining === 0;
+                },
+
+                get requestScheduleClosed() {
+                    return Boolean(this.account && this.requestSchedule?.enabled && this.requestSchedule.isOpen === false);
+                },
+
+                get requestScheduleZone() {
+                    const zone = this.requestSchedule?.timeZone || 'Asia/Jakarta';
+                    return zone === 'Asia/Jakarta' ? 'WIB' : zone;
+                },
+
+                get requestScheduleLabel() {
+                    if (!this.requestSchedule?.enabled) return '';
+                    const { startTime, endTime } = this.requestSchedule;
+                    const hours = `${startTime}–${endTime} ${this.requestScheduleZone}`;
+                    return this.requestScheduleClosed ? `Request tutup. Jam buka ${hours}.` : `Jam request ${hours}.`;
+                },
+
+                get addRequestBlocked() {
+                    return this.isLoading || this.requestQuotaExhausted || this.requestScheduleClosed;
                 },
 
                 get adminQueueFull() {
@@ -620,7 +652,7 @@
                 
                 // Add new request
                 async addRequest() {
-                    if (!this.isLoggedIn || this.requestQuotaExhausted) return;
+                    if (!this.isLoggedIn || this.addRequestBlocked) return;
 
                     // Validasi input
                     if (!this.validateInput()) {
@@ -910,6 +942,44 @@
                     } catch (error) {
                         this.showToast('Gagal mengubah mode acak', 'error');
                     }
+                },
+
+                openRequestScheduleModal() {
+                    if (!this.isAdmin || this.adminRole !== 'super' || !this.requestSchedule) return;
+                    const { enabled, startTime, endTime } = this.requestSchedule;
+                    this.requestScheduleForm = { enabled, startTime, endTime };
+                    this.requestScheduleError = '';
+                    this.showRequestScheduleModal = true;
+                    this.$nextTick(() => this.$refs.requestScheduleEnabled?.focus());
+                },
+
+                closeRequestScheduleModal() {
+                    if (!this.showRequestScheduleModal || this.isSavingRequestSchedule) return;
+                    this.showRequestScheduleModal = false;
+                    this.$nextTick(() => this.$refs.requestScheduleTrigger?.focus());
+                },
+
+                async saveRequestSchedule() {
+                    if (!this.isAdmin || this.adminRole !== 'super' || this.isSavingRequestSchedule) return;
+                    this.isSavingRequestSchedule = true;
+                    this.requestScheduleError = '';
+                    try {
+                        const result = await this.apiRequest('/admin/request-schedule', {
+                            method: 'POST',
+                            headers: this.getAdminHeaders(true),
+                            body: JSON.stringify(this.requestScheduleForm)
+                        });
+                        if (!result.ok) {
+                            this.requestScheduleError = this.getRequestFailureMessage(result, 'Gagal menyimpan jadwal request');
+                            if (this.shouldClearSessionOnError(result.data)) this.clearAdminSession(true);
+                            return;
+                        }
+                        this.requestSchedule = result.data.requestSchedule;
+                        this.showToast('Jadwal request disimpan', 'success');
+                    } finally {
+                        this.isSavingRequestSchedule = false;
+                    }
+                    this.closeRequestScheduleModal();
                 },
 
                 async resetSystemStats() {

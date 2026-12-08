@@ -32,7 +32,7 @@ async function testServer(t) {
   });
   await fs.symlink(path.join(root, 'node_modules'), path.join(directory, 'node_modules'), 'dir');
   await fs.cp(path.join(root, 'public'), path.join(directory, 'public'), { recursive: true });
-  for (const file of ['server.js', 'server-utils.js', 'priority-policy.js', 'fair-random.js', 'gemini-song-normalizer.js']) {
+  for (const file of ['server.js', 'server-utils.js', 'priority-policy.js', 'fair-random.js', 'gemini-song-normalizer.js', 'request-schedule.js']) {
     await fs.copyFile(path.join(root, file), path.join(directory, file));
   }
   await fs.mkdir(path.join(directory, 'data'));
@@ -63,6 +63,7 @@ async function testServer(t) {
         BRIDGE_TOKEN: 'test-bridge',
         GEMINI_API_KEY: '',
         GOOGLE_API_KEY: '',
+        REQUEST_TIMEZONE: 'Asia/Jakarta',
         TEST_CLOCK: clockPath
       },
       stdio: ['ignore', 'pipe', 'pipe']
@@ -371,12 +372,75 @@ test('each member can submit five songs a day before playback starts', async (t)
   assert.equal(nextDayQueue.accountQuota.remaining, 4);
 });
 
+test('Super Admin can schedule new member requests while the existing queue keeps playing', async (t) => {
+  const { api, setClock, stop, start } = await testServer(t);
+  const login = async () => (await api('/auth/login', { body: { username: 'rina', password } })).data.token;
+  const adminLogin = async () => (await api('/admin/login', { body: { password } })).data.token;
+  let member = (await api('/auth/register', {
+    body: { name: 'Rina', division: 'QC', username: 'rina', password }
+  })).data.token;
+  const admin = await adminLogin();
+  const saveSchedule = (token, body) => api('/admin/request-schedule', { token, body });
+  const add = (token, title, artist, isPriority = false) =>
+    api('/request-song', { token, body: { title, artist, isPriority } });
+  const queue = async (token) => (await api('/queue-info', { token })).data;
+  const daySchedule = { enabled: true, startTime: '09:00', endTime: '17:00' };
+
+  assert.equal((await queue()).requestSchedule?.isOpen, true);
+  assert.equal((await saveSchedule(member, daySchedule)).status, 403);
+  assert.equal((await saveSchedule(admin, { ...daySchedule, endTime: '09:00' })).data.error.code, 'INVALID_REQUEST_SCHEDULE');
+  assert.equal((await saveSchedule(admin, daySchedule)).status, 200);
+  const closed = await add(member, 'Yellow', 'Coldplay');
+  assert.equal(closed.status, 403);
+  assert.equal(closed.data.error.code, 'REQUEST_SCHEDULE_CLOSED');
+  assert.equal(closed.data.error.meta.requestSchedule.nextOpenTime, '09:00');
+  assert.equal((await queue(member)).accountQuota.remaining, 5);
+
+  const adminSong = await add(admin, 'Pupus', 'Dewa 19');
+  assert.equal(adminSong.status, 200);
+  assert.equal((await api('/remove-request/' + adminSong.data.request.id, { token: admin, method: 'DELETE' })).status, 200);
+
+  await setClock(Date.parse('2026-12-02T02:00:00Z'));
+  member = await login();
+  assert.equal((await queue()).requestSchedule.isOpen, true);
+  const first = await add(member, 'Yellow', 'Coldplay');
+  const waiting = await add(member, 'Hampa', 'Ari Lasso');
+  assert.equal(first.status, 200);
+  assert.equal(waiting.data.request.status, 'waiting');
+
+  await setClock(Date.parse('2026-12-02T10:00:00Z'));
+  assert.equal((await queue()).requestSchedule.isOpen, false);
+  assert.equal((await add(member, 'Bad Guy', 'Billie Eilish', true)).data.error.code, 'REQUEST_SCHEDULE_CLOSED');
+  const playback = await api('/get-request', { bridge: true });
+  assert.equal(playback.data.id, first.data.request.id);
+  const afterPlayback = await queue(member);
+  assert.equal(afterPlayback.queue[0].id, waiting.data.request.id);
+  assert.equal(afterPlayback.accountQuota.remaining, 3);
+  assert.equal(afterPlayback.priorityCredit.remaining, 3);
+
+  await stop();
+  await start();
+  const restored = await queue(await login());
+  assert.equal(restored.requestSchedule.isOpen, false);
+  assert.equal(restored.requestSchedule.startTime, '09:00');
+  assert.equal(restored.requestSchedule.endTime, '17:00');
+  const overnight = { enabled: true, startTime: '22:00', endTime: '02:00' };
+  const restartedAdmin = await adminLogin();
+  assert.equal((await saveSchedule(restartedAdmin, overnight)).status, 200);
+  await setClock(Date.parse('2026-12-02T18:59:59Z'));
+  assert.equal((await queue()).requestSchedule.isOpen, true);
+  await setClock(Date.parse('2026-12-02T19:00:00Z'));
+  assert.equal((await queue()).requestSchedule.isOpen, false);
+  assert.equal((await saveSchedule(await adminLogin(), { ...overnight, enabled: false })).status, 200);
+  assert.equal((await queue()).requestSchedule.isOpen, true);
+});
+
 test('the 200-song global limit sends a member’s song to their waiting list', async (t) => {
   const { api, sql, stop, start } = await testServer(t);
   await stop();
   await sql(`ALTER TABLE Requests DROP COLUMN requester;
   INSERT INTO AppStates (key, stats, createdAt, updatedAt) VALUES (
-    'state', '{"_queueSettings":{"requestSchedule":{"enabled":true,"startTime":"00:00","endTime":"00:01"}}}',
+    'state', '{"_queueSettings":{"requestSchedule":{"enabled":true,"startTime":"23:00","endTime":"00:01"}}}',
     '2026-01-01', '2026-01-01'
   ) ON CONFLICT(key) DO UPDATE SET stats = excluded.stats;
   WITH RECURSIVE counter(n) AS (
@@ -405,7 +469,8 @@ test('the 200-song global limit sends a member’s song to their waiting list', 
   const { data } = await api('/queue-info', { token: admin });
   assert.equal(data.queue[0].requester, null);
   assert.equal(data.queue.length, 200);
-  assert.equal(data.requestSchedule, undefined);
+  assert.equal(data.requestSchedule.isOpen, true);
+  assert.equal(data.requestSchedule.startTime, '23:00');
   assert.equal((await api('/remove-request/legacy-1', { token: admin, method: 'DELETE' })).status, 200);
   const { data: updatedQueue } = await api('/queue-info', { token: other });
   assert.equal(updatedQueue.queueLength, 200);

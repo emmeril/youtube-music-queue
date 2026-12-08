@@ -126,6 +126,31 @@ test('opening the add song form while signed out opens the account dialog', () =
   assert.equal(state.resumeAddAfterLogin, true);
 });
 
+test('a closed request schedule blocks the member form and lets Super Admin submit', async () => {
+  const { state } = loadApp();
+  state.account = { username: 'rina', division: 'QC' };
+  state.requestSchedule = { enabled: true, isOpen: false, startTime: '09:00', endTime: '17:00', timeZone: 'Asia/Jakarta' };
+  state.newRequest = { title: 'Yellow', artist: 'Coldplay' };
+  state.$nextTick = () => {};
+  state.loadData = async () => {};
+  const requests = [];
+  state.apiRequest = async (url) => {
+    requests.push(url);
+    return { ok: true, data: { queuePosition: 1 } };
+  };
+
+  assert.equal(state.requestScheduleClosed, true);
+  await state.addRequest();
+  assert.deepEqual(requests, []);
+
+  state.account = null;
+  state.isAdmin = true;
+  state.adminRole = 'super';
+  assert.equal(state.requestScheduleClosed, false);
+  await state.addRequest();
+  assert.deepEqual(requests, ['/request-song']);
+});
+
 test('changing modes or closing the account dialog masks the password again', () => {
   const { state } = loadApp();
   state.$nextTick = () => {};

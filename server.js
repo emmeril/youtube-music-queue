@@ -7,6 +7,13 @@ const crypto = require('crypto');
 const { Sequelize, DataTypes, UniqueConstraintError } = require('sequelize');
 const { normalizeSongWithGemini, DEFAULT_MODEL: DEFAULT_GEMINI_MODEL } = require('./gemini-song-normalizer');
 const {
+  DEFAULT_REQUEST_SCHEDULE,
+  DEFAULT_REQUEST_TIMEZONE,
+  getRequestScheduleStatus,
+  normalizeRequestSchedule,
+  validateRequestSchedule
+} = require('./request-schedule');
+const {
   DAILY_REQUEST_LIMIT,
   DAILY_PRIORITY_CREDIT_LIMIT,
   getJakartaDay,
@@ -56,6 +63,8 @@ const SESSION_DURATION = 8 * 60 * 60 * 1000; // 8 jam
 const SESSION_REFRESH_THRESHOLD = 60 * 60 * 1000; // 1 jam (sliding expiration)
 const MAX_HISTORY_LIMIT = 100;
 const FAIR_RANDOM_POOL_SIZE = 20;
+const REQUEST_SCHEDULE_KEY = 'request-schedule';
+const REQUEST_TIMEZONE = process.env.REQUEST_TIMEZONE || DEFAULT_REQUEST_TIMEZONE;
 const DEFAULT_UNKNOWN_TITLE = 'Tidak ada lagu';
 const DEFAULT_UNKNOWN_LABEL = 'Tidak diketahui';
 const DEFAULT_UNKNOWN = 'unknown';
@@ -348,6 +357,7 @@ let state = {
     totalPlayTime: 0
   },
   randomQueueEnabled: false,
+  requestSchedule: DEFAULT_REQUEST_SCHEDULE,
   songEndTimeout: null,
   requestStartTime: 0,
   originalLockDuration: 0
@@ -821,7 +831,8 @@ function sendQueueRequestFailure(res, result) {
     cooldown: result.cooldown,
     artist: result.artist,
     limit: result.limit,
-    priorityCount: result.priorityCount
+    priorityCount: result.priorityCount,
+    requestSchedule: result.requestSchedule
   });
 }
 
@@ -1050,6 +1061,26 @@ function getRandomQueueMeta() {
       ? 'Bobot Gemini: Dangdut > Indonesia > Barat > K-pop.'
       : 'Antrean diputar sesuai urutan.',
     shortLabel: state.randomQueueEnabled ? 'Fair Random' : 'FIFO'
+  };
+}
+
+function getPublicRequestSchedule(now = Date.now()) {
+  return getRequestScheduleStatus(state.requestSchedule, { now: new Date(now), timeZone: REQUEST_TIMEZONE });
+}
+
+function getRequestScheduleFailure(session, now) {
+  if (session.role !== 'member' || !state.requestSchedule.enabled) return null;
+  const requestSchedule = getPublicRequestSchedule(now);
+  if (requestSchedule.isOpen) return null;
+
+  const { startTime, endTime, timeZone } = requestSchedule;
+  const zone = timeZone === DEFAULT_REQUEST_TIMEZONE ? 'WIB' : timeZone;
+  return {
+    success: false,
+    status: 403,
+    code: 'REQUEST_SCHEDULE_CLOSED',
+    error: `Request lagu dibuka pukul ${startTime} sampai ${endTime} ${zone}.`,
+    requestSchedule
   };
 }
 
@@ -1349,6 +1380,8 @@ async function addRequestToQueue(query, { ip, userAgent, position, isPriority, s
     }
 
     const acceptedAt = Date.now();
+    const scheduleFailure = getRequestScheduleFailure(session, acceptedAt);
+    if (scheduleFailure) return scheduleFailure;
     const day = getJakartaDay(new Date(acceptedAt));
     const quota = username ? getDailyAllowance(memberRequestUsage.get(username), day, DAILY_REQUEST_LIMIT) : null;
     if (quota?.remaining === 0) {
@@ -1573,6 +1606,12 @@ async function loadData() {
 
     // Load state global
     const appState = await AppState.findByPk('state');
+    const savedSchedule = await AppState.findByPk(REQUEST_SCHEDULE_KEY);
+    const legacySchedule = appState?.stats?._queueSettings?.requestSchedule;
+    state.requestSchedule = normalizeRequestSchedule(savedSchedule?.stats ?? legacySchedule);
+    if (!savedSchedule && legacySchedule) {
+      await AppState.upsert({ key: REQUEST_SCHEDULE_KEY, stats: state.requestSchedule });
+    }
     if (appState) {
       state.activeRequest = appState.activeRequest;
       state.requestLockUntil = appState.requestLockUntil || 0;
@@ -2215,6 +2254,7 @@ app.get('/status', (req, res) => {
     remainingSlots,
     stats: state.stats,
     randomQueueEnabled: state.randomQueueEnabled,
+    requestSchedule: getPublicRequestSchedule(now),
     lockInfo: {
       basedOnSongDuration: state.currentSong.duration,
       originalLock: state.originalLockDuration,
@@ -2297,6 +2337,8 @@ app.get('/get-request', requireBridgeClient, serializeQueueMutation(async (req, 
 
 app.post('/request-song', requireRequester, async (req, res) => {
   try {
+    const scheduleFailure = getRequestScheduleFailure(req.requestSession);
+    if (scheduleFailure) return sendQueueRequestFailure(res, scheduleFailure);
     return await handleSongRequestEnqueue(req, res, { isPriority: req.body?.isPriority === true });
   } catch (error) {
     return sendInternalError(res, req.path, error);
@@ -2432,6 +2474,26 @@ app.post('/admin/queue-random-mode', requireSuperAdmin, async (req, res) => {
     return sendInternalError(res, req.path, error);
   }
 });
+
+app.post('/admin/request-schedule', requireSuperAdmin, serializeQueueMutation(async (req, res) => {
+  try {
+    const schedule = {
+      enabled: normalizeBoolean(req.body?.enabled),
+      startTime: normalizeInput(req.body?.startTime),
+      endTime: normalizeInput(req.body?.endTime)
+    };
+    const validation = validateRequestSchedule(schedule);
+    if (!validation.ok) {
+      return sendError(res, 400, 'INVALID_REQUEST_SCHEDULE', validation.message);
+    }
+
+    await AppState.upsert({ key: REQUEST_SCHEDULE_KEY, stats: schedule });
+    state.requestSchedule = schedule;
+    return res.json({ success: true, requestSchedule: getPublicRequestSchedule() });
+  } catch (error) {
+    return sendInternalError(res, req.path, error);
+  }
+}));
 
 app.post('/admin/reset-system-stats', requireSuperAdmin, async (req, res) => {
   try {
@@ -2623,6 +2685,7 @@ app.get('/queue-info', (req, res) => {
     waitingRequests: username ? state.waitingRequests.filter((request) => isRequestOwner(request, viewer))
       .map((request) => serializeRequest(request, viewer)) : undefined,
     queueLength: state.requestQueue.length,
+    requestSchedule: getPublicRequestSchedule(now),
     randomQueueEnabled: state.randomQueueEnabled,
     priorityCount,
     priorityLimit,
